@@ -4,6 +4,7 @@
 """
 import os
 import sys
+import unicodedata
 from datetime import datetime
 
 # =====================================================
@@ -81,7 +82,6 @@ class TreeviewConfig:
     TAG_SUMMARY = "SUMMARY"       # まとめ行タグ
     TAG_NORMAL = "normal_row"     # 通常行(偶数)
     TAG_ODD = "odd_row"           # 通常行(奇数)
-    TAG_DUPLICATE = "duplicate"   # 重複データタグ
     TAG_SAT = "saturday"          # 土曜日タグ
     TAG_SUN = "sunday"            # 日曜日タグ
     
@@ -90,7 +90,6 @@ class TreeviewConfig:
     BG_SUMMARY = "#d4edda"       # まとめ行背景色
     BG_NORMAL = "white"            # 通常行背景色
     BG_ODD = "#f8f9fa"           # 奇数行背景色
-    BG_DUPLICATE = "#ffcccc"     # 重複データ背景色
     BG_SAT = "#fffef7"           # 土曜日背景色
     BG_SUN = "#f8f8f2"           # 日曜日背景色
     
@@ -155,8 +154,8 @@ class DialogConfig:
     MIN_SIZE_RATIO = 0.75  # 最小サイズ比率
     
     # 個別ダイアログサイズ
-    TRANSACTION_WIDTH = 700
-    TRANSACTION_HEIGHT = 500
+    TRANSACTION_WIDTH = 1000
+    TRANSACTION_HEIGHT = 550
     
     CHART_WIDTH = 900
     CHART_HEIGHT = 600
@@ -175,20 +174,24 @@ def get_current_month():
     """現在の月を取得"""
     return datetime.now().month
 
+def parse_integer(text):
+    """金額・ポイント文字列を整数に変換する。不正な値はValueError。
+
+    全角数字・全角￥・カンマを受け付ける。空欄は0。
+    """
+    clean = unicodedata.normalize('NFKC', str(text if text is not None else ''))
+    clean = clean.replace(',', '').replace('¥', '').strip()
+    return int(clean) if clean else 0
+
+
 def parse_amount(amount_str):
     """
-    金額文字列を整数に変換する
-    
-    Args:
-        amount_str: 金額を表す文字列
-        
+    金額文字列を整数に変換する（表示・集計用）。
+
     Returns:
         int: パースされた金額(失敗時は0)
     """
-    if not amount_str:
-        return 0
     try:
-        clean_amount = str(amount_str).replace(',', '').replace('¥', '').strip()
-        return int(clean_amount) if clean_amount else 0
+        return parse_integer(amount_str)
     except ValueError:
         return 0

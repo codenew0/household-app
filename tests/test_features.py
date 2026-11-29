@@ -1,5 +1,7 @@
 import copy
 import datetime
+import json
+import subprocess
 import os
 import sys
 import tempfile
@@ -9,7 +11,9 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from models.data_manager import DataManager
-from models.clipboard import decode_clipboard, PLAIN_AMOUNT, DETAIL_ROWS, CELL_BLOCK
+from models.clipboard import decode_clipboard, decode_detail_rows, PLAIN_AMOUNT, DETAIL_ROWS, CELL_BLOCK
+from utils.instance_lock import acquire_lock, release_lock
+from utils.receipt_ocr import recognize_layout
 from models.transactions import cash_amount, normalize, PENDING, validate
 
 
@@ -31,6 +35,97 @@ class FeatureTests(unittest.TestCase):
     def subscription(self, day=31, start='2026-01-01'):
         return self.manager.save_subscription('動画', '配信会社', '1000', day, 'カード', start)
 
+    def test_detail_clipboard_rejects_malformed_rows_and_ignores_empty_list(self):
+        self.assertEqual(decode_detail_rows('[]'), [])
+        self.assertEqual(decode_detail_rows('店\t100\tメモ')[0][:3], ['店', '100', 'メモ'])
+        for text in ('[["店"]]', '[null]', '[{"day":1,"col_idx":1,"data":[123]}]'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                decode_detail_rows(text)
+
+    def test_clipboard_rejects_duplicate_and_boolean_positions(self):
+        cell = {'day': 1, 'col_idx': 1, 'data': []}
+        with self.assertRaises(ValueError):
+            decode_clipboard(json.dumps([cell, cell]))
+        cell['day'] = True
+        with self.assertRaises(ValueError):
+            decode_clipboard(json.dumps([cell]))
+
+    def test_transaction_settings_failure_restores_disk_and_memory(self):
+        key = '2026-7-1-1'
+        before = [normalize(['旧店舗', '100', ''])]
+        self.manager.data[key] = before
+        self.manager.save_transaction(key)
+        with patch.object(self.manager, 'save_settings', side_effect=[OSError('disk full'), None]):
+            with self.assertRaises(OSError):
+                self.manager.apply_transaction_changes(
+                    {key: [normalize(['新店舗', '200', ''])]}, remember_partners=True)
+        self.assertEqual(self.manager.data[key], before)
+        self.assertNotIn('新店舗', self.manager.transaction_partners)
+        other = DataManager(json_dir=self.root_dir)
+        other.load_data()
+        self.assertEqual(other.data[key], before)
+
+    def test_batch_save_writes_each_month_only_once(self):
+        changes = {f'2026-7-{day}-1': [normalize(['店', '100', ''])] for day in range(1, 10)}
+        self.manager.data.update(changes)
+        with patch.object(self.manager, '_save_month_data', wraps=self.manager._save_month_data) as save:
+            self.manager.save_transactions(changes, create_snapshot=False)
+        self.assertEqual(save.call_count, 1)
+        other = DataManager(json_dir=self.root_dir)
+        other.load_data()
+        self.assertEqual(other.data, changes)
+
+    def test_snapshot_reads_explicit_storage_paths(self):
+        other = DataManager(json_dir=os.path.join(self.root_dir, 'separate'))
+        other.data = {'2026-7-1-1': [normalize(['別保存先', '123', ''])]}
+        other.save_transaction('2026-7-1-1')
+        path = other.snapshot('test', from_disk=True)
+        with open(path, encoding='utf-8') as stream:
+            state = json.load(stream)
+        self.assertEqual(state['data'], other.data)
+
+    def test_final_installment_at_maximum_year(self):
+        item = {'start': '9999-12-01', 'day': 31, 'interval_months': 1, 'payment_count': 1}
+        self.assertEqual(list(self.manager.iter_recurring_payment_dates(item)),
+                         [(1, datetime.date(9999, 12, 31))])
+
+    def test_bulk_edit_rejects_duplicate_and_negative_references(self):
+        key = '2026-7-1-1'
+        row = normalize(['shop', '100', ''])
+        self.manager.data[key] = [row]
+        for references in ([(key, -1, row)], [(key, 0, row), (key, 0, row)]):
+            with self.subTest(references=references), patch.object(self.manager, 'snapshot') as snapshot:
+                with self.assertRaises(ValueError):
+                    self.manager.edit_entries(references, 'delete')
+                snapshot.assert_not_called()
+                self.assertEqual(self.manager.data[key], [row])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows OCR')
+    def test_ocr_timeout_is_reported_as_recognition_failure(self):
+        with patch('utils.receipt_ocr.subprocess.run', side_effect=subprocess.TimeoutExpired('OCR', 90)):
+            with self.assertRaisesRegex(RuntimeError, '時間内'):
+                recognize_layout('receipt.jpg')
+
+    def test_instance_lock_contention_and_reopen(self):
+        path = os.path.join(self.root_dir, 'app.lock')
+        with open(path, 'w', encoding='utf-8') as stream:
+            stream.write('stale process')
+        first = acquire_lock(path)
+        self.assertIsNotNone(first)
+        try:
+            second = acquire_lock(path)
+            try:
+                self.assertIsNone(second)
+            finally:
+                release_lock(second)
+        finally:
+            release_lock(first)
+        again = acquire_lock(path)
+        try:
+            self.assertIsNotNone(again)
+        finally:
+            release_lock(again)
+
     def test_month_end_catchup_pending_and_restart_idempotency(self):
         self.subscription()
         self.assertEqual(self.manager.generate_due_subscriptions(datetime.date(2026, 3, 1)), 2)
@@ -45,7 +140,7 @@ class FeatureTests(unittest.TestCase):
     def test_deleted_occurrence_stays_deleted(self):
         self.subscription()
         self.manager.generate_due_subscriptions(datetime.date(2026, 1, 31))
-        self.manager.delete_transaction_data('2026-1-31-7')
+        self.manager.set_transaction_data("2026-1-31-7", [])
         self.manager.save_transaction('2026-1-31-7')
         other = DataManager()
         other.load_settings()

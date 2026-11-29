@@ -1,10 +1,12 @@
 """明細の共通形式。先頭3項目は既存データと互換。"""
-from config import parse_amount
+from config import parse_amount, parse_integer
 
 PENDING = "未確定"
 
 
 def normalize(row):
+    if not isinstance(row, (list, tuple)):
+        raise ValueError("明細は項目の配列で指定してください。")
     values = [str(value) if value is not None else "" for value in row[:7]]
     return values + [""] * (7 - len(values))
 
@@ -36,11 +38,12 @@ def describe(row):
 
 
 def validate(row):
+    if not isinstance(row, (list, tuple)) or len(row) < 2:
+        raise ValueError("明細には支払先と金額の項目が必要です。")
     values = normalize(row)
     for index, label in ((1, "金額"), (3, "ポイント")):
-        text = values[index].replace(",", "").replace("¥", "").strip()
         try:
-            number = int(text or "0")
+            number = parse_integer(values[index])
         except ValueError:
             raise ValueError(f"{label}は整数で入力してください。")
         if index == 3 and number < 0:
@@ -48,4 +51,6 @@ def validate(row):
         values[index] = str(number)
     if int(values[3]) > max(0, int(values[1])):
         raise ValueError("利用ポイントはポイント利用前の金額以下で入力してください。")
+    if values[5] not in ("", PENDING):
+        raise ValueError("明細の状態は空欄または未確定で指定してください。")
     return values

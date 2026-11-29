@@ -125,7 +125,7 @@ class CsvDialog(BaseDialog):
             return
         try:
             manager = self.parent_app.data_manager
-            imported = manager.import_csv(path, start, end, mode, len(self.parent_app.get_all_columns()), preview_only=True)
+            imported, row_count = manager.preview_csv(path, start, end, len(self.parent_app.get_all_columns()))
             duplicates = manager.duplicate_candidates(imported, include_existing=mode == 'append')
             if duplicates:
                 review = DuplicateReviewDialog(self, duplicates)
@@ -133,8 +133,7 @@ class CsvDialog(BaseDialog):
                 self.grab_set()
                 if not review.accepted:
                     return
-            count = self.parent_app.data_manager.import_csv(
-                path, start, end, mode, len(self.parent_app.get_all_columns()))
+            count = manager.apply_csv_import(imported, row_count, start, end, mode)
             # CSV変更はメイン画面の既存Undo履歴では安全に巻き戻せない。
             self.parent_app.undo_stack.clear()
             self.parent_app._show_month(self.parent_app.current_month)

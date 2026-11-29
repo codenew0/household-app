@@ -2,9 +2,9 @@ build/
 dist/
 __pycache__/
 *.spec
+tests/
 .claude/
 
 # データフォルダ（サンプルは除外しない）
 household_json/*
 !household_json/settings.sample.json
-tests/

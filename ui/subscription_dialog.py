@@ -138,7 +138,9 @@ class SubscriptionDialog(BaseDialog):
         if not selected:
             return
         self.selected_id = selected[0]
-        raw = next(s for s in self.app.data_manager.subscriptions if s['id'] == self.selected_id)
+        raw = next((s for s in self.app.data_manager.subscriptions if s.get('id') == self.selected_id), None)
+        if raw is None:
+            return
         item = self.app.data_manager.recurring_payment_values(raw)
         values = {**item, 'start': item['start'],
                   'payment_count': item['payment_count'] or ''}
@@ -169,7 +171,7 @@ class SubscriptionDialog(BaseDialog):
             previous = self.app.data_manager.subscriptions[:]
             try:
                 self.app.data_manager.subscriptions = [
-                    item for item in previous if item['id'] != self.selected_id]
+                    item for item in previous if item.get('id') != self.selected_id]
                 self.app.data_manager.save_settings()
             except OSError as error:
                 self.app.data_manager.subscriptions = previous

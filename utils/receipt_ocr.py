@@ -100,9 +100,12 @@ def recognize_layout(path, regions=None):
     command = base64.b64encode(OCR_SCRIPT.encode('utf-16-le')).decode('ascii')
     executable = os.path.join(environment.get('SystemRoot', r'C:\Windows'),
                               'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    result = subprocess.run([executable, '-NoProfile', '-NonInteractive', '-EncodedCommand', command],
-                            env=environment, capture_output=True, encoding='utf-8', errors='replace',
-                            timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        result = subprocess.run([executable, '-NoProfile', '-NonInteractive', '-EncodedCommand', command],
+                                env=environment, capture_output=True, encoding='utf-8', errors='replace',
+                                timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError('文字認識が時間内に完了しませんでした。画像を小さくして再試行してください。') from error
     if result.returncode:
         raise RuntimeError('文字認識に失敗しました。Windowsの日本語OCR機能と画像サイズを確認してください。\n' + result.stderr[-1800:])
     return json.loads(result.stdout.lstrip('\ufeff'))

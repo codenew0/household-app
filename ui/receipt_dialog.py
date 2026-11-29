@@ -1,5 +1,4 @@
 """OCR結果を確認し、分類ごとの明細として登録する画面。"""
-import copy
 import datetime
 import queue
 import threading
@@ -88,7 +87,7 @@ class ReceiptDialog(BaseDialog):
             with Image.open(path) as image:
                 self.source_image = ImageOps.exif_transpose(image).copy()
             self.render_image()
-        except OSError as error:
+        except (OSError, Image.DecompressionBombError) as error:
             messagebox.showerror('画像エラー', str(error), parent=self)
             return
         self.load_button.configure(state='disabled')
@@ -106,6 +105,8 @@ class ReceiptDialog(BaseDialog):
         self.after(100, self.poll)
 
     def poll(self):
+        if not self.winfo_exists():
+            return
         try:
             success, result = self.results.get_nowait()
         except queue.Empty:
@@ -215,26 +216,14 @@ class ReceiptDialog(BaseDialog):
             messagebox.showwarning('明細なし', '確認した明細を一覧に追加してください。', parent=self)
             return
         manager = self.app.data_manager
-        keys = {key for _, key, _ in self.staged}
-        old = [(key, copy.deepcopy(manager.get_transaction_data(key)) or None) for key in keys]
-        previous_partners = manager.transaction_partners.copy()
+        changes = {}
         for _, key, row in self.staged:
-            manager.set_transaction_data(key, list(manager.get_transaction_data(key)) + [row])
+            changes.setdefault(key, list(manager.get_transaction_data(key))).append(row)
         try:
-            manager.save_transactions(keys)
-            manager.transaction_partners.update(row[0] for _, _, row in self.staged)
-            manager.save_settings()
+            previous = manager.apply_transaction_changes(changes, remember_partners=True)
         except OSError as error:
-            for key, rows in old:
-                manager.set_transaction_data(key, rows or [])
-            manager.transaction_partners = previous_partners
-            try:
-                manager.save_transactions(keys, create_snapshot=False)
-                manager.save_settings()
-            except OSError:
-                pass
             messagebox.showerror('保存エラー', f'保存できませんでした。再試行の前に保存先を確認してください。\n{error}', parent=self)
             return
-        self.app._save_undo_state('paste', old)
+        self.app._save_undo_state('paste', previous)
         self.app._show_month(self.app.current_month)
         self.destroy()

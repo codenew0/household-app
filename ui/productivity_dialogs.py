@@ -6,6 +6,7 @@ from tkinter import ttk, messagebox
 from ui.base_dialog import BaseDialog
 from ui.form_widgets import scrollable_form, polish_form
 from ui.month_picker import MonthPicker
+from config import parse_amount
 from models.transactions import normalize, cash_amount, is_pending
 
 
@@ -124,7 +125,7 @@ class LedgerListDialog(BaseDialog):
             if column == 'date':
                 return self.manager._parse_key(self.references[iid][0])[:3]
             value = self.tree.set(iid, column)
-            return int(value.replace(',', '') or '0') if column in ('amount', 'points', 'cash') else value.casefold()
+            return parse_amount(value) if column in ('amount', 'points', 'cash') else value.casefold()
         for index, iid in enumerate(sorted(self.tree.get_children(), key=key, reverse=self.sort_reverse)):
             self.tree.move(iid, '', index)
         for name, title in self.column_titles.items():
@@ -172,10 +173,7 @@ class LedgerListDialog(BaseDialog):
         if len(self.chosen()) != 1:
             return
         year, month, day, column = self.manager._parse_key(self.chosen()[0][0])
-        self.app.current_year = year
-        self.app.update_year_display()
-        self.app.select_month(month)
-        self.app.navigate_to_cell(day, column)
+        self.app.go_to(year, month, day, column)
         self.destroy()
 
     def chosen(self):
@@ -215,8 +213,10 @@ class LedgerListDialog(BaseDialog):
         if len(self.chosen()) != 1: return
         from ui.transaction_dialog import TransactionDialog
         key, _, _ = self.chosen()[0]
-        column = self.manager._parse_key(key)[3]
-        dialog = TransactionDialog(self, self.app, key, self.app.get_all_columns()[column])
+        _, _, day, column = self.manager._parse_key(key)
+        columns = self.app.get_all_columns()
+        title = '収入' if day == 0 else columns[column] if 0 <= column < len(columns) else f'列{column}'
+        dialog = TransactionDialog(self, self.app, key, title)
         self.wait_window(dialog)
         self.grab_set(); self.refresh()
 

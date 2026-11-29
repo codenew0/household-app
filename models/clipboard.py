@@ -31,12 +31,33 @@ def decode_clipboard(text):
         raise ValueError("クリップボードの形式が不正です。")
 
     cells = []
+    positions = set()
     for cell in value:
         day = cell.get("day")
         column = cell.get("col_idx")
         rows = cell.get("data", [])
-        if not isinstance(day, int) or not isinstance(column, int) or not isinstance(rows, list):
+        if (type(day) is not int or type(column) is not int
+                or not 0 <= day <= 31 or column < 1
+                or not isinstance(rows, list)):
             raise ValueError("クリップボードのセル情報が不正です。")
+        if (day, column) in positions:
+            raise ValueError("クリップボードに同じセルが複数あります。")
+        positions.add((day, column))
         cells.append({"day": day, "col_idx": column,
                       "data": [validate(row) for row in rows]})
     return CELL_BLOCK, cells
+
+
+def decode_detail_rows(text):
+    """明細行・セルのJSON、または支払先/金額/メモ等のタブ区切りを読む。"""
+    if not text.strip():
+        return []
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        rows = [line.split('\t')[:5] for line in text.splitlines() if line.strip()]
+        return [validate(row) for row in rows]
+    kind, values = decode_clipboard(text)
+    if kind == CELL_BLOCK:
+        return [row for cell in values for row in cell['data']]
+    return values

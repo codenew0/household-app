@@ -15,12 +15,7 @@ from models.data_manager import DataManager
 
 class DataManagerRegressionTests(unittest.TestCase):
     def make_manager(self, root):
-        manager = DataManager()
-        manager.JSON_DIR = root
-        manager.SETTINGS_FILE = os.path.join(root, "settings.json")
-        manager.DATA_ROOT_DIR = os.path.join(root, "data")
-        os.makedirs(manager.DATA_ROOT_DIR, exist_ok=True)
-        return manager
+        return DataManager(json_dir=root)
 
     def test_legacy_root_files_are_ignored(self):
         with tempfile.TemporaryDirectory() as root:
