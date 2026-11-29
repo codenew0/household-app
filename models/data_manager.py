@@ -14,13 +14,14 @@ import tempfile
 import copy
 from models.transactions import normalize, validate, PENDING, describe, cash_amount
 from models.productivity import ProductivityMixin
+from models.master_data import MasterDataMixin
 from config import DefaultColumns
 from utils.app_logging import logger
 
 
 CSV_COLUMNS = (
     "年", "月", "日", "列番号", "項目", "支払先", "金額", "メモ",
-    "ポイント", "支払方法", "状態", "自動登録ID",
+    "ポイント", "支払方法", "状態", "自動登録ID", "受取日",
 )
 CSV_REQUIRED_COLUMNS = {"年", "月", "日", "列番号", "支払先", "金額", "メモ"}
 # Excel等で式として解釈される先頭文字。テキスト列だけ ' を付けて無害化する。
@@ -41,7 +42,7 @@ class DataFileError(OSError):
     """月別データファイルが読めず、書き込むと内容を失うおそれがある。"""
 
 
-class DataManager(ProductivityMixin):
+class DataManager(ProductivityMixin, MasterDataMixin):
     """家計データの管理を担当するクラス"""
 
     @staticmethod
@@ -68,6 +69,7 @@ class DataManager(ProductivityMixin):
         self.subscription_runs = set()
         self.budgets = {}
         self.load_warnings = []
+        self._init_master_data()
         # 読み込めなかった月 {(年, 月): パス}。上書きによる消失を防ぐため保存を拒否する。
         self.unreadable_months = {}
         self.corrupt_backups = set()  # 退避コピーを確保できた読込不能月
@@ -138,7 +140,7 @@ class DataManager(ProductivityMixin):
     def _to_new_format_transaction(col_index, transaction):
         """内部形式の1取引を月別JSON形式に変換する。"""
         transaction = normalize(transaction)
-        return {
+        record = {
             "列目": str(col_index),
             "支払先": str(transaction[0]) if transaction[0] else "",
             "金額": str(transaction[1]) if transaction[1] else "",
@@ -148,6 +150,9 @@ class DataManager(ProductivityMixin):
             "状態": transaction[5],
             "自動登録ID": transaction[6]
         }
+        if transaction[7]:
+            record["受取日"] = transaction[7]  # 収入だけで使うため、空欄は書かない
+        return record
 
     def _convert_file_to_internal_format(self, year, month, month_data):
         """
@@ -194,7 +199,8 @@ class DataManager(ProductivityMixin):
                     transaction.get("ポイント", ""),
                     transaction.get("支払方法", ""),
                     transaction.get("状態", ""),
-                    transaction.get("自動登録ID", "")
+                    transaction.get("自動登録ID", ""),
+                    transaction.get("受取日", "")
                 ]))
 
         return internal_data
@@ -464,6 +470,7 @@ class DataManager(ProductivityMixin):
                     self.payment_methods = settings.get('payment_methods', self.payment_methods)
                     self.subscription_runs = set(settings.get("subscription_runs", []))
                     self.budgets = settings.get('budgets', {})
+                    self._load_master_data(settings)
             except Exception as e:
                 logger.error("設定読み込みエラー: %s", e)
                 timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -483,7 +490,8 @@ class DataManager(ProductivityMixin):
             "subscriptions": self.subscriptions,
             "payment_methods": self.payment_methods,
             "subscription_runs": sorted(self.subscription_runs),
-            "budgets": self.budgets
+            "budgets": self.budgets,
+            **self._master_data_settings(),
         }
         self._write_json(self.SETTINGS_FILE, settings)
     
@@ -538,11 +546,15 @@ class DataManager(ProductivityMixin):
 
     def remove_payment_method(self, name):
         previous = self.payment_methods[:]
+        previous_master = (copy.deepcopy(self.partner_lists), copy.deepcopy(self.payment_method_rules),
+                           copy.deepcopy(self.statement_aliases))
         self.payment_methods = [method for method in previous if method != name]
+        self._remove_method_from_master(name)
         try:
             self.save_settings()
         except OSError:
             self.payment_methods = previous
+            self.partner_lists, self.payment_method_rules, self.statement_aliases = previous_master
             raise
     
     def set_transaction_data(self, dict_key, data_list):
@@ -586,11 +598,14 @@ class DataManager(ProductivityMixin):
             for item in self.subscriptions:
                 if item.get('category') == old_name:
                     item['category'] = new_name
+            previous_master = (copy.deepcopy(self.partner_lists), copy.deepcopy(self.statement_aliases))
+            self._rename_category_in_master(old_name, new_name)
             try:
                 self.save_settings()
             except OSError:
                 self.custom_columns = previous_columns
                 self.subscriptions = previous_subscriptions
+                self.partner_lists, self.statement_aliases = previous_master
                 raise
             return True
         return False
@@ -604,6 +619,7 @@ class DataManager(ProductivityMixin):
         previous_columns = self.custom_columns[:]
         previous_budgets = copy.deepcopy(self.budgets)
         previous_subscriptions = copy.deepcopy(self.subscriptions)
+        previous_master = (copy.deepcopy(self.partner_lists), copy.deepcopy(self.statement_aliases))
         affected_months = {parsed[:2] for key in self.data if (parsed := self._parse_key(key)) and parsed[3] >= column}
         # 読めない月の列番号はずらせないため、ずれを防ぐには削除自体を止める。
         self.ensure_writable(affected_months | set(self.unreadable_months))
@@ -617,6 +633,7 @@ class DataManager(ProductivityMixin):
                     kind = item.get('kind', 'サブスクリプション')
                     item['category'] = self.RECURRING_DEFAULT_CATEGORIES.get(kind, 'サブスク')
             self.custom_columns.remove(column_name)
+            self._remove_category_from_master(column_name)
             new_data = {}
             for key, transactions in self.data.items():
                 parsed = self._parse_key(key)
@@ -638,6 +655,7 @@ class DataManager(ProductivityMixin):
             self.custom_columns = previous_columns
             self.budgets = previous_budgets
             self.subscriptions = previous_subscriptions
+            self.partner_lists, self.statement_aliases = previous_master
             try:
                 for year, month in affected_months:
                     self._save_complete_month(year, month)
@@ -689,7 +707,7 @@ class DataManager(ProductivityMixin):
                 if len(transaction) < 3:
                     continue
                 values = normalize(transaction)
-                text_fields = {0, 2, 4, 5, 6}
+                text_fields = {0, 2, 4, 5, 6}  # 受取日(7)は数字なのでそのまま
                 rows.append([
                     year, month, day, col_index, csv_safe(column_name),
                     *(csv_safe(v) if i in text_fields else v for i, v in enumerate(values))
@@ -836,8 +854,8 @@ class DataManager(ProductivityMixin):
                 memo = subscription['name']
                 if subscription['payment_count']:
                     memo += f" ({number}/{subscription['payment_count']}回)"
-                row = [subscription['partner'], subscription['amount'], memo,
-                       "0", subscription['method'], PENDING, occurrence]
+                row = normalize([subscription['partner'], subscription['amount'], memo,
+                                 "0", subscription['method'], PENDING, occurrence])
                 self.data.setdefault(key, []).append(row)
                 affected.add(key)
                 generated.append(occurrence)
@@ -902,7 +920,8 @@ class DataManager(ProductivityMixin):
                         csv_unescape(row.get("支払先", "")), row.get("金額", ""),
                         csv_unescape(row.get("メモ", "")), row.get("ポイント", ""),
                         csv_unescape(row.get("支払方法", "")),
-                        row.get("状態", "") or "", csv_unescape(row.get("自動登録ID", ""))
+                        row.get("状態", "") or "", csv_unescape(row.get("自動登録ID", "")),
+                        row.get("受取日", "") or ""
                     ]))
                 except ValueError as error:
                     raise ValueError(f"{line_number}行目: {error}") from error

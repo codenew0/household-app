@@ -27,8 +27,16 @@ from ui.receipt_dialog import ReceiptDialog
 from ui.base_dialog import BaseDialog
 from ui.productivity_dialogs import LedgerListDialog, BudgetDialog, RecoveryDialog
 from ui.month_picker import MonthPicker
+from ui.partner_dialog import PartnerListDialog
+from ui.payment_methods_dialog import PaymentMethodsDialog
+from ui.billing_dialog import BillingDialog
+from ui.reconcile_dialog import ReconcileDialog
+from ui.cell_cursor import CellCursor
 from utils.date_utils import get_days_in_month
 from utils.app_logging import logger
+from utils import window_state
+import config
+import os
 import copy
 import datetime
 import re
@@ -72,6 +80,7 @@ class MainWindow:
         self.max_undo_count = 50  # 最大保持数
 
         self.current_month_button = None
+        self._shown_period = None
         self._subscription_error = None
         self._suppress_click = False
 
@@ -80,7 +89,9 @@ class MainWindow:
         self._load_data()
         self._create_ui()
         self._show_month(self.current_month)
+        self._select_initial_cell()
         self._check_subscriptions()
+        self._tracking_job = self.root.after(500, self._start_window_tracking)
 
         # ウィンドウクローズ時の処理を設定
         self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
@@ -128,22 +139,99 @@ class MainWindow:
             self.root.after(60000, self._check_subscriptions)
 
     def _setup_window(self):
-        """メインウィンドウの基本設定を行う"""
-        self.root.title(APP_TITLE)
+        """メインウィンドウの基本設定を行う。手動で変えたサイズがあればそれで開く。"""
+        title = APP_TITLE
+        if config.USING_OTHER_DATA_DIR:
+            # テストデータを開いていることを常に分かるようにする
+            title += f"　［別データ: {self.data_manager.JSON_DIR}］"
+        self.root.title(title)
+        self.window_state_path = os.path.join(self.data_manager.JSON_DIR, window_state.FILE_NAME)
+        self._window_tracking = False
+        self._window_changed = False
+        self._restore_zoomed = False
 
-        # ウィンドウサイズと位置の設定
-        screen_width = self.root.winfo_screenwidth()
-        screen_height = self.root.winfo_screenheight()
+        min_size = (WindowConfig.MIN_WIDTH, WindowConfig.MIN_HEIGHT)
+        saved = window_state.load(self.window_state_path)
+        if saved:
+            # 保存時と同じモニター（無ければ最も近いモニター）の作業領域に収める
+            rect = (saved['x'], saved['y'], saved['x'] + saved['width'], saved['y'] + saved['height'])
+            width, height, x, y = window_state.fit(
+                saved['width'], saved['height'], saved['x'], saved['y'],
+                window_state.work_area(self.root, rect), min_size)
+            self._restore_zoomed = saved['zoomed']
+        else:
+            width, height, x, y = window_state.default_geometry(
+                window_state.work_area(self.root), (WindowConfig.WIDTH, WindowConfig.HEIGHT))
+        self._normal_geometry = (width, height, x, y)
 
-        x = (screen_width - WindowConfig.WIDTH) // 2
-        y = (screen_height - WindowConfig.HEIGHT) // 2
-
-        self.root.geometry(f"{WindowConfig.WIDTH}x{WindowConfig.HEIGHT}+{x}+{y}")
-        self.root.minsize(WindowConfig.MIN_WIDTH, WindowConfig.MIN_HEIGHT)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self.root.minsize(min(WindowConfig.MIN_WIDTH, width), min(WindowConfig.MIN_HEIGHT, height))
         self.root.resizable(*WindowConfig.RESIZABLE)
+        self.root.bind('<Configure>', self._on_window_configure, add=True)
 
         self.root.configure(bg=self.colors['bg_primary'])
         self._setup_styles()
+
+    def _start_window_tracking(self):
+        """起動直後の自動調整が終わってから、手動でのサイズ変更を記録し始める。"""
+        if self._window_tracking:
+            return
+        if self._restore_zoomed:
+            try:
+                self.root.state('zoomed')
+            except tk.TclError:
+                pass
+        self.root.update_idletasks()
+        self._baseline_size = (self.root.winfo_width(), self.root.winfo_height())
+        self._window_tracking = True
+
+    def _on_window_configure(self, event):
+        if event.widget is not self.root or not self._window_tracking:
+            return
+        try:
+            state = self.root.state()
+        except tk.TclError:
+            return
+        if state == 'zoomed':
+            self._window_changed = True
+        elif state == 'normal':
+            try:
+                self._normal_geometry = window_state.parse_geometry(self.root.geometry())
+            except ValueError:
+                return
+            if self._normal_geometry[:2] != self._baseline_size:
+                self._window_changed = True
+
+    def _save_window_state(self):
+        """手動でサイズ・最大化を変えた場合（または保存済みの場合）だけ記録する。"""
+        if not (self._window_changed or os.path.exists(self.window_state_path)):
+            return
+        try:
+            zoomed = self.root.state() == 'zoomed'
+            width, height, x, y = self._normal_geometry
+            window_state.save(self.window_state_path, width, height, x, y, zoomed)
+        except (OSError, tk.TclError) as error:
+            logger.error('ウィンドウサイズの保存に失敗: %s', error)
+
+    def reset_window_size(self):
+        """保存したサイズを削除し、既定のサイズ・位置に戻す。"""
+        try:
+            if os.path.exists(self.window_state_path):
+                os.remove(self.window_state_path)
+        except OSError as error:
+            messagebox.showerror('ウィンドウサイズ', str(error), parent=self.root)
+            return
+        self._window_tracking = False
+        self._restore_zoomed = False  # 起動時の「最大化で開く」を再適用しない
+        self.root.after_cancel(self._tracking_job)
+        if self.root.state() == 'zoomed':
+            self.root.state('normal')
+        width, height, x, y = window_state.default_geometry(
+            window_state.work_area(self.root), (WindowConfig.WIDTH, WindowConfig.HEIGHT))
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self._normal_geometry = (width, height, x, y)
+        self._window_changed = False
+        self._tracking_job = self.root.after(300, self._start_window_tracking)
 
     def _setup_styles(self):
         """ttkウィジェットのカスタムスタイルを定義する"""
@@ -239,6 +327,8 @@ class MainWindow:
                     icon='warning', parent=self.root):
                 return
         self.data_manager.save_backup()
+        self._save_window_state()
+        self.root.after_cancel(self._tracking_job)
         self.root.destroy()
 
     def _create_ui(self):
@@ -254,29 +344,107 @@ class MainWindow:
 
         header_inner = tk.Frame(header, bg=self.colors['bg_secondary'])
         header_inner.pack(fill=tk.X, padx=15, pady=8)
+        header_inner.grid_columnconfigure(1, weight=1)
 
-        self._create_year_controls(header_inner)
-        self._create_month_buttons(header_inner)
-        self.month_picker = MonthPicker(header_inner, self.current_year, self.current_month, self._select_year_month, anchor=self.year_label, theme='main')
+        # 左: 年月の移動と月ボタン / 右: 検索・図表・CSV・明細一覧
+        # 幅が足りない時は右側のボタンを2段目へ回す（_layout_header）
+        self.header_left = tk.Frame(header_inner, bg=self.colors['bg_secondary'])
+        self.header_actions = tk.Frame(header_inner, bg=self.colors['bg_secondary'])
+        self._create_year_controls(self.header_left)
+        self._create_month_buttons(self.header_left)
+        self.month_picker = MonthPicker(self.header_left, self.current_year, self.current_month, self._select_year_month, anchor=self.year_label, theme='main')
+        self._create_search_button(self.header_actions)
+        self._create_chart_button(self.header_actions)
+        self._create_csv_button(self.header_actions)
+        self._create_current_month_button(self.header_actions)
+        self._header_wrapped = None
+        self.header_left.grid(row=0, column=0, sticky='w')
+        header_inner.bind('<Configure>', lambda event: self._layout_header(event.width))
 
-        # 検索ボタン
-        self._create_search_button(header_inner)
-
-        # 図表ボタン
-        self._create_chart_button(header_inner)
-
-        # CSV入出力ボタン
-        self._create_csv_button(header_inner)
-
-        # 現在月表示(右側、クリック可能)
-        self._create_current_month_button(header_inner)
+        # 収入・支出・収支の集計バー（表の下）
+        self._create_summary_bar(main_container)
 
         # メインテーブルセクション
-        tree_section = tk.Frame(main_container, bg=self.colors['bg_secondary'])
-        tree_section.pack(fill=tk.BOTH, expand=True)
+        self.tree_section = tk.Frame(main_container, bg=self.colors['bg_secondary'])
+        self.tree_section.pack(fill=tk.BOTH, expand=True)
 
-        self._create_treeview(tree_section)
+        self._create_treeview(self.tree_section)
         self._update_month_buttons()
+
+    def _layout_header(self, width):
+        """ヘッダーの幅に合わせて、右側のボタン群を1段目右端か2段目に置く。"""
+        needed = self.header_left.winfo_reqwidth() + self.header_actions.winfo_reqwidth() + 20
+        wrapped = width < needed
+        if wrapped == self._header_wrapped:
+            return
+        self._header_wrapped = wrapped
+        self.header_actions.grid_forget()
+        if wrapped:
+            self.header_actions.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        else:
+            self.header_actions.grid(row=0, column=1, sticky='e')
+
+    def _create_summary_bar(self, parent):
+        """月の収入・支出・収支を、ラベル付きで表の下に表示する。"""
+        bg, box_bg = self.colors['bg_secondary'], self.colors['bg_tertiary']
+        bar = tk.Frame(parent, bg=bg)
+        bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        inner = tk.Frame(bar, bg=bg)
+        inner.pack(fill=tk.X, padx=15, pady=8)
+        self.summary_boxes = {}
+        self.summary_values = {}
+        tooltips = {'income': '_show_income_tooltip', 'expense': '_show_expense_tooltip'}
+        for key, title in (('income', '今月の収入'), ('expense', '今月の支出'), ('balance', '収支')):
+            box = tk.Frame(inner, bg=box_bg, padx=14, pady=6)
+            box.pack(side=tk.LEFT, padx=(0, 10))
+            caption = tk.Label(box, text=title, font=('Yu Gothic UI', 10), bg=box_bg,
+                               fg=self.colors['text_secondary'])
+            caption.pack(side=tk.LEFT)
+            value = tk.Label(box, text='¥0', font=('Yu Gothic UI', 15, 'bold'), bg=box_bg,
+                             fg=self.colors['text_primary'])
+            value.pack(side=tk.LEFT, padx=(10, 0))
+            self.summary_boxes[key] = (box, caption, value)
+            self.summary_values[key] = value
+            if key in tooltips:
+                for widget in (box, caption, value):
+                    widget.bind('<Enter>', lambda e, name=tooltips[key]: getattr(self.tooltip, name)(e))
+                    widget.bind('<Leave>', lambda e: self.tooltip._hide_tooltip())
+        for widget in self.summary_boxes['income']:
+            widget.configure(cursor='hand2')
+            widget.bind('<Button-1>', lambda e: self.open_income_dialog())
+        ttk.Button(inner, text='💴 収入を入力', style='Accent.TButton',
+                   command=self.open_income_dialog).pack(side=tk.LEFT, padx=(4, 0))
+        self.key_hint = tk.Label(inner, text='矢印キーでセル移動・Shift+矢印で範囲選択・Enterで明細入力',
+                                 font=('Yu Gothic UI', 9), bg=bg, fg=self.colors['text_secondary'])
+        self.key_hint.pack(side=tk.RIGHT)
+
+        def fit_hint(event):
+            # 収入・支出・収支とボタンを優先し、入りきらない時はヒントを隠す
+            others = sum(child.winfo_reqwidth() + 10 for child in inner.winfo_children()
+                         if child is not self.key_hint)
+            if event.width < others + self.key_hint.winfo_reqwidth():
+                self.key_hint.pack_forget()
+            elif not self.key_hint.winfo_ismapped():
+                self.key_hint.pack(side=tk.RIGHT)
+        inner.bind('<Configure>', fit_hint)
+
+    def income_key(self):
+        return f"{self.current_year}-{self.current_month}-0-{DefaultColumns.INCOME_COLUMN_INDEX}"
+
+    def open_income_dialog(self):
+        """表示中の月の収入明細を開く。"""
+        dialog = TransactionDialog(self.root, self, self.income_key(), f'{self.current_month}月の収入')
+        self.root.wait_window(dialog)
+        if self.tree:
+            self.tree.focus_set()
+
+    def _flash_income(self):
+        """検索などから収入へ移動した時、集計バーの収入欄を一時的に強調する。"""
+        widgets = self.summary_boxes['income']
+        for widget in widgets:
+            widget.configure(bg=self.colors['accent'])
+        self.root.after(900, lambda: [w.configure(bg=self.colors['bg_tertiary'])
+                                      for w in widgets if w.winfo_exists()])
 
     def _create_menu(self):
         """機能を用途別にまとめたメニューバーを作成する。"""
@@ -287,14 +455,22 @@ class MainWindow:
                 ('バックアップから復元…', RecoveryDialog, ''),
             )),
             ('入力・管理', (
+                ('この月の収入…', lambda parent, app: app.open_income_dialog(), ''),
                 ('未確定の一括確認…', lambda parent, app: LedgerListDialog(parent, app, pending=True), ''),
+                ('明細の取り込み・照合（入力漏れの確認）…', ReconcileDialog, ''),
+                ('支払先の管理…', PartnerListDialog, ''),
+                ('支払方法・締め日の管理…', lambda parent, app: PaymentMethodsDialog(parent, app.data_manager), ''),
                 ('レシートOCR…', ReceiptDialog, ''),
                 ('定期支払い…', SubscriptionDialog, ''),
+            )),
+            ('表示', (
+                ('ウィンドウサイズを既定に戻す', lambda parent, app: app.reset_window_size(), ''),
             )),
             ('検索・分析', (
                 ('検索…', SearchDialog, 'Ctrl+F'),
                 ('明細一覧…', LedgerListDialog, ''),
                 ('予算・残額・前月比較…', BudgetDialog, ''),
+                ('カード請求の確認…', BillingDialog, ''),
                 ('図表…', ChartDialog, ''),
             )),
         )
@@ -320,12 +496,12 @@ class MainWindow:
         ttk.Button(year_nav, text="◀", width=3, style='Nav.TButton',
                 command=self._prev_month).pack(side=tk.LEFT, padx=(0, 4))
 
-        # 年表示（クリックでダイアログ表示）
+        # 年月表示（クリックで年月の選択を表示）
         year_display = tk.Frame(year_nav, bg=self.colors['bg_tertiary'],
                                 cursor='hand2')
         year_display.pack(side=tk.LEFT, padx=4)
 
-        self.year_label = tk.Label(year_display, text=str(self.current_year),
+        self.year_label = tk.Label(year_display, text=self._year_month_text(),
                                 font=FontConfig.TITLE,
                                 bg=self.colors['bg_tertiary'],
                                 fg=self.colors['text_primary'],
@@ -353,6 +529,9 @@ class MainWindow:
             btn.pack(side=tk.LEFT, padx=1)
             self.month_buttons.append(btn)
 
+    def _year_month_text(self):
+        return f"{self.current_year}年 {self.current_month:02d}月"
+
     def _open_year_input_dialog(self, event=None):
         self.month_picker.set(self.current_year, self.current_month)
         self.month_picker.open()
@@ -366,7 +545,7 @@ class MainWindow:
     def _create_search_button(self, parent):
         """検索ボタンを作成"""
         search_container = tk.Frame(parent, bg=self.colors['bg_secondary'])
-        search_container.pack(side=tk.LEFT, padx=(20, 0))
+        search_container.pack(side=tk.LEFT, padx=(0, 0))
 
         ttk.Button(search_container, text="🔍 検索 (Ctrl+F)", width=15, style='Accent.TButton',
                    command=lambda: SearchDialog(self.root, self)).pack()
@@ -389,10 +568,10 @@ class MainWindow:
     def _create_current_month_button(self, parent):
         """現在月表示ボタンを作成"""
         month_info = tk.Frame(parent, bg=self.colors['bg_secondary'])
-        month_info.pack(side=tk.RIGHT)
+        month_info.pack(side=tk.LEFT, padx=(10, 0))
 
         self.current_month_button = ttk.Button(month_info,
-                                               text=f"📅 {self.current_month:02d}月",
+                                               text="📋 明細一覧",
                                                style='Month.TButton',
                                                command=self._open_monthly_data)
         self.current_month_button.pack()
@@ -454,12 +633,12 @@ class MainWindow:
         # スクロールバー(縦)
         v_scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         v_scrollbar.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=v_scrollbar.set)
+        self.tree.configure(yscrollcommand=lambda *args: (v_scrollbar.set(*args), self._refresh_cell_cursor()))
 
         # スクロールバー(横)
         h_scrollbar = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
         h_scrollbar.grid(row=1, column=0, sticky="ew")
-        self.tree.configure(xscrollcommand=h_scrollbar.set)
+        self.tree.configure(xscrollcommand=lambda *args: (h_scrollbar.set(*args), self._refresh_cell_cursor()))
 
         # Treeviewのスタイル設定
         self._configure_treeview_style()
@@ -468,9 +647,6 @@ class MainWindow:
         self.tree.tag_configure('pending', foreground='red')
         self.tree.tag_configure(TreeviewConfig.TAG_TOTAL,
                                 background=TreeviewConfig.BG_TOTAL,
-                                font=FontConfig.HEADING)
-        self.tree.tag_configure(TreeviewConfig.TAG_SUMMARY,
-                                background=TreeviewConfig.BG_SUMMARY,
                                 font=FontConfig.HEADING)
         self.tree.tag_configure(TreeviewConfig.TAG_NORMAL,
                                 background=TreeviewConfig.BG_NORMAL)
@@ -489,6 +665,13 @@ class MainWindow:
         self.tree.bind("<Shift-MouseWheel>",
                        lambda e: self.tree.xview_scroll(int(-1 * (e.delta / 120)), "units"))
         self.tree.bind("<space>", self._on_space_key)
+        self.tree.bind("<Return>", self._on_space_key)
+        self.tree.bind("<F2>", self._on_space_key)
+        for key, delta in (('Up', (-1, 0)), ('Down', (1, 0)), ('Left', (0, -1)), ('Right', (0, 1))):
+            self.tree.bind(f"<{key}>", lambda e, d=delta: self._move_cursor(*d))
+            self.tree.bind(f"<Shift-{key}>", lambda e, d=delta: self._move_cursor(*d, extend=True))
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._refresh_cell_cursor())
+        self.cell_cursor = CellCursor(self.tree, self._selection_rects)
 
         # 右クリックメニュー(カスタム列用)
         self.column_context_menu = tk.Menu(self.root, tearoff=0)
@@ -520,7 +703,7 @@ class MainWindow:
     def update_year_display(self):
         """年表示を更新"""
         self.month_picker.set(self.current_year, self.current_month)
-        self.year_label.configure(text=str(self.current_year))
+        self.year_label.configure(text=self._year_month_text())
 
     def _select_year_month(self, year, month):
         self.current_year = year
@@ -529,7 +712,6 @@ class MainWindow:
     def select_month(self, month):
         """指定された月を選択する"""
         self.current_month = month
-        self.current_month_button.config(text=f"📅 {month:02d}月")
         self._update_month_buttons()
         self._show_month(month)
 
@@ -539,7 +721,7 @@ class MainWindow:
         検索ダイアログや月間データダイアログから呼び出す用。
 
         Args:
-            day: 移動先の日（0=まとめ行）
+            day: 移動先の日（0=月の収入。集計バーの収入欄を強調する）
             col_index: 移動先の列インデックス
         """
         if not self.tree:
@@ -552,9 +734,10 @@ class MainWindow:
         target_item = None
 
         if day == 0:
-            target_item = items[-1]
+            self._flash_income()
+            return
         else:
-            for item in items[:-2]:
+            for item in items[:-1]:
                 values = self.tree.item(item, 'values')
                 if values and str(values[0]).strip().split('(')[0].strip() == str(day):
                     target_item = item
@@ -573,6 +756,8 @@ class MainWindow:
             self.selection_start_row = target_item
             self.selection_start_col = col_id
             self.ctrl_selected_cells = [(target_item, col_id)]
+            self._see_column(col_index)
+            self._refresh_cell_cursor()
 
             self.root.after(100, self._release_click)
 
@@ -591,8 +776,6 @@ class MainWindow:
         self.update_year_display()
         for month, button in enumerate(self.month_buttons, 1):
             button.configure(style="Selected.TButton" if month == self.current_month else "Modern.TButton")
-        if self.current_month_button:
-            self.current_month_button.configure(text=f"📅 {self.current_month:02d}月")
 
     def _open_monthly_data(self):
         """選択中の月に絞った統合明細一覧を開く。"""
@@ -610,6 +793,10 @@ class MainWindow:
         """指定された月のデータを表示する"""
         if not self.tree:
             return
+
+        # 同じ月の再描画（明細編集後など）では選択セルを保つ
+        kept = self._capture_selection() if self._shown_period == (self.current_year, self.current_month) else None
+        self._shown_period = (self.current_year, self.current_month)
 
         # 既存の表示をクリア
         self.ctrl_selected_cells.clear()
@@ -646,15 +833,11 @@ class MainWindow:
         total_row = [" 合計 "] + ["  "] * (len(all_columns) - 1) + [""]
         self.tree.insert("", "end", values=total_row, tags=(TreeviewConfig.TAG_TOTAL,))
 
-        # まとめ行(収入・支出の表示)
-        income_val = self.data_manager.monthly_income(self.current_year, self.current_month)
-        inc_str = f" {income_val} " if income_val != 0 else "  "
-        summary_row = [" まとめ ", "  ", " 収入 ", inc_str, " 支出 ", "  "] + \
-                      ["  "] * (len(all_columns) - 6) + [""]
-        self.tree.insert("", "end", values=summary_row, tags=(TreeviewConfig.TAG_SUMMARY,))
-
-        # 合計とまとめ行の値を更新
+        # 合計行と集計バーの値を更新
         self._update_totals()
+        if kept:
+            self._restore_selection(kept)
+        self._refresh_cell_cursor()
 
     def _calculate_day_totals(self, day, daily):
         """特定の日の各項目の合計金額を計算する"""
@@ -687,30 +870,143 @@ class MainWindow:
         return formatted
 
     def _update_totals(self):
-        """合計行とまとめ行の値をデータから更新する"""
+        """合計行と集計バー（収入・支出・収支）をデータから更新する"""
         items = self.tree.get_children()
-        if len(items) < 2:
+        if not items:
             return
-        total_row_id, summary_row_id = items[-2], items[-1]
+        total_row_id = items[-1]
         cols = len(self.get_all_columns())
         spending = self.data_manager.monthly_spending(self.current_year, self.current_month)
         income = self.data_manager.monthly_income(self.current_year, self.current_month)
 
-        def cell(value):
-            return f" {value} " if value != 0 else "  "
-
         total_vals = list(self.tree.item(total_row_id, 'values'))
         total_vals += [""] * (cols + 1 - len(total_vals))
         for i in range(1, cols):
-            total_vals[i] = cell(spending.get(i, 0))
+            value = spending.get(i, 0)
+            total_vals[i] = f" {value} " if value != 0 else "  "
         self.tree.item(total_row_id, values=total_vals)
 
-        grand_total = sum(spending.get(i, 0) for i in range(1, cols))
-        summary_vals = list(self.tree.item(summary_row_id, 'values'))
-        summary_vals += [""] * (cols + 1 - len(summary_vals))
-        summary_vals[1] = cell(income - grand_total)
-        summary_vals[DefaultColumns.EXPENSE_COLUMN_INDEX] = cell(grand_total)
-        self.tree.item(summary_row_id, values=summary_vals)
+        expense = sum(spending.get(i, 0) for i in range(1, cols))
+        balance = income - expense
+        self.summary_values['income'].configure(text=f"¥{income:,}")
+        self.summary_values['expense'].configure(text=f"¥{expense:,}")
+        self.summary_values['balance'].configure(
+            text=f"{'+' if balance > 0 else ''}¥{balance:,}".replace('¥-', '-¥'),
+            fg=self.colors['accent_green'] if balance >= 0 else self.colors['accent_red'])
+
+    # ---------- セル選択とキーボード操作 ----------
+    def _day_rows(self):
+        """日付行（合計行を除く）。"""
+        return self.tree.get_children()[:-1]
+
+    def _select_initial_cell(self):
+        """起動直後から矢印キーで操作できるよう、今日（なければ1日）の最初の分類を選ぶ。"""
+        rows = self._day_rows()
+        if not rows:
+            return
+        today = datetime.date.today()
+        day = today.day if (today.year, today.month) == (self.current_year, self.current_month) else 1
+        self._set_single_cell(rows[min(day, len(rows)) - 1], "#2")
+        self.tree.focus_set()
+
+    def _set_single_cell(self, row_id, col_id):
+        self.tree.selection_set(row_id)
+        self.tree.focus(row_id)
+        self.tree.see(row_id)
+        self.selected_column_id = col_id
+        self.selection_start_row = row_id
+        self.selection_start_col = col_id
+        self.ctrl_selected_cells = [(row_id, col_id)]
+        self._refresh_cell_cursor()
+
+    def _move_cursor(self, row_delta, column_delta, extend=False):
+        """矢印キーでセル単位に移動する。Shift付きなら開始セルからの範囲を広げる。"""
+        rows = self._day_rows()
+        if not rows:
+            return 'break'
+        columns = len(self.get_all_columns())
+        focus = self.tree.focus()
+        row = rows.index(focus) if focus in rows else 0
+        column = self._column_index(self.selected_column_id) or 1
+        row = min(max(row + row_delta, 0), len(rows) - 1)
+        column = min(max(column + column_delta, 1), columns - 1)
+        row_id, col_id = rows[row], f"#{column + 1}"
+        if extend and self.selection_start_row in rows and self.selection_start_col:
+            self._select_range(self.selection_start_row, self.selection_start_col, row_id, col_id)
+            self.ctrl_selected_cells = []
+            self.selected_column_id = col_id
+            self.tree.focus(row_id)
+            self.tree.see(row_id)
+        else:
+            self._set_single_cell(row_id, col_id)
+        self._see_column(column)
+        self._refresh_cell_cursor()
+        return 'break'
+
+    def _see_column(self, column):
+        """横スクロールして指定列を表示範囲に入れる。"""
+        widths = [int(self.tree.column(f"#{i + 1}", 'width'))
+                  for i in range(len(self.get_all_columns()) + 1)]
+        total = sum(widths)
+        if not total or not 0 <= column < len(widths):
+            return
+        left = sum(widths[:column])
+        right = left + widths[column]
+        first, last = self.tree.xview()
+        view_left, view_right = first * total, last * total
+        if left < view_left:
+            self.tree.xview_moveto(left / total)
+        elif right > view_right:
+            self.tree.xview_moveto((right - (view_right - view_left)) / total)
+
+    def _refresh_cell_cursor(self):
+        cursor = getattr(self, 'cell_cursor', None)
+        if cursor is not None and self.tree is not None:
+            cursor.schedule()
+
+    def _ctrl_mode(self, selected_items):
+        return (len(self.ctrl_selected_cells) > 1
+                and all(row_id in selected_items for row_id, _ in self.ctrl_selected_cells))
+
+    def _selection_rects(self):
+        """選択セルを囲む枠。Ctrl選択はセルごと、それ以外は範囲全体を1つの枠にする。"""
+        if self.tree is None:
+            return []
+        boxes = [box for row_id, col_id, _, _ in self._get_selected_cells()
+                 if (box := self.tree.bbox(row_id, col_id))]
+        if not boxes:
+            return []
+        rects = [(x, y, x + w, y + h) for x, y, w, h in boxes]
+        if self._ctrl_mode(self.tree.selection()):
+            return rects
+        return [(min(r[0] for r in rects), min(r[1] for r in rects),
+                 max(r[2] for r in rects), max(r[3] for r in rects))]
+
+    def _capture_selection(self):
+        """再描画前の選択を（日, 列）で記録する。"""
+        if not self.tree or not self.tree.selection():
+            return None
+        day_of = lambda row_id: self._row_day(row_id) if row_id and self.tree.exists(row_id) else None
+        return {
+            'focus': day_of(self.tree.focus()),
+            'start': (day_of(self.selection_start_row), self.selection_start_col),
+            'column': self.selected_column_id,
+            'rows': [day_of(row_id) for row_id in self.tree.selection()],
+            'ctrl': [(day_of(row_id), col_id) for row_id, col_id in self.ctrl_selected_cells],
+        }
+
+    def _restore_selection(self, kept):
+        rows = self._day_rows()
+        row_of = lambda day: rows[day - 1] if day and 1 <= day <= len(rows) else None
+        selected = [row_of(day) for day in kept['rows'] if row_of(day)]
+        if not selected:
+            return
+        self.tree.selection_set(selected)
+        if row_of(kept['focus']):
+            self.tree.focus(row_of(kept['focus']))
+        self.selected_column_id = kept['column']
+        self.selection_start_row, self.selection_start_col = row_of(kept['start'][0]), kept['start'][1]
+        self.ctrl_selected_cells = [(row_of(day), col_id) for day, col_id in kept['ctrl'] if row_of(day)]
 
     def _on_single_click(self, event):
         """シングルクリックイベントを処理する"""
@@ -718,12 +1014,20 @@ class MainWindow:
             return
         region = self.tree.identify_region(event.x, event.y)
 
-        # クリックされた列IDを取得して保存（コピー＆ペースト用）
         col_id = self.tree.identify_column(event.x)
         row_id = self.tree.identify_row(event.y)
 
-        if col_id:
-            self.selected_column_id = col_id
+        if region == "heading":
+            # 見出しのクリックでは選択セルを変えない（+列だけ列追加）
+            if self._column_index(col_id) == len(self.get_all_columns()):
+                self._add_column()
+            return
+
+        if not row_id or not col_id:
+            return
+        # クリックされた列を記録（コピー＆ペースト・キー操作用）
+        self.selected_column_id = col_id
+        self._refresh_cell_cursor()
 
         # Shift+クリックの場合は範囲選択
         if event.state & 0x1 and row_id and col_id:  # Shiftキー
@@ -732,7 +1036,9 @@ class MainWindow:
                 self._select_range(self.selection_start_row, self.selection_start_col, row_id, col_id)
                 # Ctrl選択リストをクリア
                 self.ctrl_selected_cells = []
-                return
+                self.tree.focus(row_id)
+                # Treeview標準のShift+クリック（フォーカス行からの範囲）で上書きさせない
+                return 'break'
 
         # Ctrl+クリックの場合は個別選択モード
         if event.state & 0x4 and row_id and col_id:  # Ctrlキー
@@ -758,14 +1064,6 @@ class MainWindow:
             self.selection_start_col = col_id
             # Ctrl選択リストをクリア
             self.ctrl_selected_cells = [(row_id, col_id)]
-
-        if region == "heading":
-            if col_id:
-                col_index = int(col_id[1:]) - 1
-                all_columns = self.get_all_columns()
-
-                if col_index == len(all_columns):  # +ボタン列
-                    self._add_column()
 
     def _select_range(self, start_row_id, start_col_id, end_row_id, end_col_id):
         """
@@ -827,22 +1125,15 @@ class MainWindow:
         """編集可能なセルから（データキー、表示分類名）を取得する。"""
         if not row_id or not col_id:
             return None
-        items = self.tree.get_children()
-        if len(items) < 2 or row_id == items[-2]:
-            return None
+        if row_id not in self._day_rows():
+            return None  # 合計行
         column = self._column_index(col_id)
         if column is None or not 0 < column < len(self.get_all_columns()):
             return None
-        if row_id == items[-1]:
-            if column != DefaultColumns.INCOME_COLUMN_INDEX:
-                return None
-            day = 0
-            column_name = "収入"
-        else:
-            day = self._row_day(row_id)
-            if day is None:
-                return None
-            column_name = self.tree.heading(col_id, "text")
+        day = self._row_day(row_id)
+        if day is None:
+            return None
+        column_name = self.tree.heading(col_id, "text")
         key = f"{self.current_year}-{self.current_month}-{day}-{column}"
         return key, column_name
 
@@ -853,6 +1144,9 @@ class MainWindow:
         dialog = TransactionDialog(self.root, self, *target)
         if wait:
             self.root.wait_window(dialog)
+            if self.tree:
+                self.tree.focus_set()
+                self._refresh_cell_cursor()
 
     def _on_right_click(self, event):
         """右クリックイベントを処理する"""
@@ -920,10 +1214,11 @@ class MainWindow:
             self.tree.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
     def _on_space_key(self, event):
-        """選択中の編集可能セルをSpaceキーで開く。"""
-        selected_items = self.tree.selection()
-        if selected_items and self.tree.focus():
-            self._open_transaction_dialog(selected_items[0], self.selected_column_id)
+        """選択中のセルの明細をSpace・Enter・F2で開く。"""
+        row_id = self.tree.focus()
+        if row_id and row_id in self.tree.selection():
+            self._open_transaction_dialog(row_id, self.selected_column_id, wait=True)
+        return 'break'
 
     def _reset_all_column_widths(self):
         """指定された列の幅をデフォルトにリセットする"""
@@ -980,10 +1275,8 @@ class MainWindow:
     def _recreate_treeview(self):
         """Treeviewを再作成する"""
         if self.tree:
-            tree_parent = self.tree.master
-            self.tree.destroy()
             self.tree = None
-            self._create_treeview(tree_parent)
+            self._create_treeview(self.tree_section)
 
     def _edit_column_name(self, col_index=None):
         """カスタム列の名前を編集する"""
@@ -1075,21 +1368,18 @@ class MainWindow:
 
 
     def _get_selected_cells(self):
-        """現在の単一・矩形・Ctrl選択を共通のセル情報へ変換する。"""
+        """現在の単一・矩形・Ctrl選択を共通のセル情報 (行ID, 列ID, 日, 列) へ変換する。"""
         selected_items = self.tree.selection()
         if not selected_items:
             return []
-
-        items = self.tree.get_children()
-        total_row_id = items[-2] if len(items) >= 2 else None
-        summary_row_id = items[-1] if len(items) >= 1 else None
+        day_rows = set(self._day_rows())
         column_count = len(self.get_all_columns())
 
-        if (len(self.ctrl_selected_cells) > 1
-                and all(row_id in selected_items for row_id, _ in self.ctrl_selected_cells)):
+        if self._ctrl_mode(selected_items):
             candidates = list(self.ctrl_selected_cells)
-        elif (len(selected_items) > 1 and self.selection_start_col
-              and self.selected_column_id):
+        elif (self.selection_start_col and self.selected_column_id
+              and self.selection_start_row in selected_items):
+            # 開始セルから現在セルまでの矩形（1行で複数列の場合も含む）
             start = self._column_index(self.selection_start_col)
             end = self._column_index(self.selected_column_id)
             if start is None or end is None:
@@ -1106,14 +1396,10 @@ class MainWindow:
 
         cells = []
         for row_id, col_id in candidates:
-            if not self.tree.exists(row_id):
-                continue
+            if row_id not in day_rows:
+                continue  # 合計行
             column = self._column_index(col_id)
-            if row_id == total_row_id or column is None or not 0 < column < column_count:
-                continue
-            if row_id == summary_row_id:
-                if column == DefaultColumns.INCOME_COLUMN_INDEX:
-                    cells.append((row_id, "#4", 0, DefaultColumns.INCOME_COLUMN_INDEX))
+            if column is None or not 0 < column < column_count:
                 continue
             day = self._row_day(row_id)
             if day is not None:
@@ -1206,9 +1492,8 @@ class MainWindow:
         for cell in cells:
             day = base_day + cell['day'] - first_day
             column = base_column + cell['col_idx'] - first_column
-            if not 0 <= day <= days_in_month or not 0 < column < column_count:
-                continue
-            if day == 0 and column != DefaultColumns.INCOME_COLUMN_INDEX:
+            # 収入（日=0）は詳細画面の行コピーで扱う
+            if not 1 <= day <= days_in_month or not 0 < column < column_count:
                 continue
             key = f"{self.current_year}-{self.current_month}-{day}-{column}"
             changes[key] = cell['data']

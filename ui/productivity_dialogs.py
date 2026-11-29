@@ -109,10 +109,18 @@ class LedgerListDialog(BaseDialog):
                 if self.query.get().casefold() not in (' '.join(value) + category).casefold(): continue
                 iid = str(len(self.references))
                 self.references[iid] = (key, index, copy.deepcopy(row))
-                self.tree.insert('', 'end', iid=iid, values=(f'{year}-{month:02d}-{day:02d}', category, value[0], value[1], value[3], cash_amount(value), value[4], value[2], value[5]), tags=('pending',) if is_pending(value) else ())
+                self.tree.insert('', 'end', iid=iid, values=(self._date_text(year, month, day, value), category, value[0], value[1], value[3], cash_amount(value), value[4], value[2], value[5]), tags=('pending',) if is_pending(value) else ())
         self.highlight_duplicates()
         self.apply_sort()
         self.total()
+
+    @staticmethod
+    def _date_text(year, month, day, value):
+        """収入（日=0）は受取日があればその日、なければ月だけを表示する。"""
+        if day == 0:
+            received = value[7] if len(value) > 7 else ''
+            return f'{year}-{month:02d}-{int(received):02d}' if received.isdigit() else f'{year}-{month:02d}（月）'
+        return f'{year}-{month:02d}-{day:02d}'
 
     def sort_by(self, column):
         self.sort_reverse = not self.sort_reverse if self.sort_column == column else False

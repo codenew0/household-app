@@ -5,7 +5,6 @@ Treeview用のツールチップ機能
 import re
 import tkinter as tk
 from models.transactions import cash_amount, describe
-from config import DefaultColumns
 
 
 class TreeviewTooltip:
@@ -64,22 +63,12 @@ class TreeviewTooltip:
             return
 
         items = self.treeview.get_children()
-        if len(items) < 2:
+        if not items:
             self._hide_tooltip()
             return
 
-        total_row_id = items[-2]
-        summary_row_id = items[-1]
-
-        if item == total_row_id:
+        if item == items[-1]:  # 合計行
             self._show_total_tooltip(event, col_index)
-        elif item == summary_row_id:
-            if col_index == DefaultColumns.INCOME_COLUMN_INDEX:
-                self._show_income_tooltip(event)
-            elif col_index == DefaultColumns.EXPENSE_COLUMN_INDEX:
-                self._show_expense_tooltip(event)
-            else:
-                self._hide_tooltip()
         else:
             m = re.search(r'\d+', str(row_values[0]))
             if m:
@@ -141,12 +130,10 @@ class TreeviewTooltip:
 
     def _show_income_tooltip(self, event):
         """収入セルのツールチップを表示"""
-        income_column = DefaultColumns.INCOME_COLUMN_INDEX
-        dict_key = f"{self.parent_app.current_year}-{self.parent_app.current_month}-0-{income_column}"
-        data_list = self.parent_app.data_manager.get_transaction_data(dict_key)
+        data_list = self.parent_app.data_manager.get_transaction_data(self.parent_app.income_key())
 
         if not data_list:
-            self._hide_tooltip()
+            self._show_tooltip(event, "収入はまだありません。クリックで入力できます。")
             return
 
         lines = ["【収入の内訳】"]
@@ -159,7 +146,8 @@ class TreeviewTooltip:
                 detail = describe(row)
 
                 total += amount
-                line = f"• {source}: ¥{amount:,}"
+                received = f"{row[7]}日 " if len(row) > 7 and row[7] else ""
+                line = f"• {received}{source}: ¥{amount:,}"
                 if detail:
                     line += f" ({detail})"
                 lines.append(line)
@@ -202,6 +190,16 @@ class TreeviewTooltip:
                          borderwidth=1,
                          font=("Arial", 9))
         label.pack()
+        # 画面の下端・右端からはみ出す場合はポインタの上・左に出す（集計バー用）
+        window = self.tooltip_window
+        window.update_idletasks()
+        width, height = window.winfo_reqwidth(), window.winfo_reqheight()
+        x, y = event.x_root + 10, event.y_root + 10
+        if y + height > window.winfo_screenheight() - 40:
+            y = max(0, event.y_root - height - 10)
+        if x + width > window.winfo_screenwidth():
+            x = max(0, event.x_root - width - 10)
+        window.wm_geometry(f"+{x}+{y}")
 
     def _hide_tooltip(self):
         """ツールチップを非表示にする"""

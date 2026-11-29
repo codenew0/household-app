@@ -1,17 +1,40 @@
-"""家計管理アプリケーションのエントリーポイント。"""
+"""家計管理アプリケーションのエントリーポイント。
+
+使い方:
+    python main.py                       # 通常のデータ（household_json）
+    python main.py --data-dir sample_data  # 別フォルダのデータ（テストデータなど）
+"""
+import argparse
+import hashlib
 import os
+import sys
 import tempfile
 import tkinter as tk
 from tkinter import messagebox
 import traceback
 
-from config import JSON_DIR
-from ui.main_window import MainWindow
-from utils.app_logging import logger, setup_logging
-from utils.font_utils import setup_japanese_font
-from utils.instance_lock import acquire_lock, release_lock
 
-LOCK_FILE = os.path.join(tempfile.gettempdir(), "kakeibo_app.lock")
+def apply_data_dir_argument(argv):
+    """--data-dir を、configを読み込む前に環境変数へ反映する。"""
+    parser = argparse.ArgumentParser(description='家計管理アプリ')
+    parser.add_argument('--data-dir', help='データを保存するフォルダ（テストデータ用など）')
+    args, _ = parser.parse_known_args(argv)
+    if args.data_dir:
+        os.environ['HOUSEHOLD_DATA_DIR'] = os.path.abspath(args.data_dir)
+
+
+if __name__ == '__main__':
+    apply_data_dir_argument(sys.argv[1:])
+
+from config import JSON_DIR  # noqa: E402  （--data-dir の反映後に読み込む）
+from ui.main_window import MainWindow  # noqa: E402
+from utils.app_logging import logger, setup_logging  # noqa: E402
+from utils.font_utils import setup_japanese_font  # noqa: E402
+from utils.instance_lock import acquire_lock, release_lock  # noqa: E402
+
+# 多重起動の防止はデータフォルダごと（テストデータと本番データは同時に開ける）
+_DATA_ID = hashlib.sha1(os.path.normcase(JSON_DIR).encode('utf-8')).hexdigest()[:10]
+LOCK_FILE = os.path.join(tempfile.gettempdir(), f"kakeibo_app_{_DATA_ID}.lock")
 
 
 def report_callback_exception(root):

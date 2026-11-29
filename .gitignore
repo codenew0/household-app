@@ -8,3 +8,6 @@ tests/
 # データフォルダ（サンプルは除外しない）
 household_json/*
 !household_json/settings.sample.json
+
+# テストデータ（tools/make_sample_data.py で作成）
+sample_data/

@@ -1,7 +1,7 @@
 """共通の配色、固定フッター、支払方法の選択部品。"""
 import tkinter as tk
-from tkinter import ttk, messagebox
-from ui.base_dialog import BaseDialog
+from tkinter import ttk
+from ui.payment_methods_dialog import PaymentMethodsDialog  # 締め日・引落日の設定を含む
 
 
 def setup_form_styles(widget):
@@ -19,6 +19,10 @@ def setup_form_styles(widget):
                         font=('Yu Gothic UI', 10, 'bold'), borderwidth=0, relief='flat')
         style.map(key, background=[('disabled', '#e2e8f0'), ('active', hover)],
                   foreground=[('disabled', '#94a3b8'), ('active', fg)])
+    # 狭い場所に置く小さいボタン（余白が大きいと文字が隠れるため）
+    style.configure('Small.Form.TButton', background='#e2e8f0', foreground='#1e293b', padding=(8, 3),
+                    font=('Yu Gothic UI', 9), borderwidth=0, relief='flat')
+    style.map('Small.Form.TButton', background=[('active', '#cbd5e1')])
 
 
 def scrollable_form(dialog, split_image=False):
@@ -87,11 +91,13 @@ def manage_payment_methods(parent, manager):
 class PaymentMethodPicker(ttk.Frame):
     def __init__(self, parent, manager):
         super().__init__(parent, style='Form.TFrame')
+        self.preserve_styles = True  # polish_form で大きいボタンに変えない
         self.manager = manager
-        self.combo = ttk.Combobox(self, state='readonly', width=19, postcommand=self.refresh)
+        setup_form_styles(self)
+        self.combo = ttk.Combobox(self, state='readonly', width=14, postcommand=self.refresh)
         self.combo.pack(side='left', fill='x', expand=True)
-        ttk.Button(self, text='管理', width=5, style='Secondary.Form.TButton',
-                   command=self.manage).pack(side='left', padx=(6, 0))
+        ttk.Button(self, text='管理', style='Small.Form.TButton',
+                   command=self.manage).pack(side='left', padx=(4, 0))
         self.refresh()
 
     def refresh(self):
@@ -113,48 +119,3 @@ class PaymentMethodPicker(ttk.Frame):
 
     def insert(self, index, value):
         self.set(value)
-
-
-class PaymentMethodsDialog(BaseDialog):
-    def __init__(self, parent, manager):
-        super().__init__(parent, '支払方法の管理', 450, 400)
-        setup_form_styles(self)
-        self.manager = manager
-        self.configure(bg='#f5f7fb')
-        ttk.Label(self, text='支払方法を登録', style='Form.TLabel').pack(anchor='w', padx=18, pady=(18, 8))
-        self.name = ttk.Entry(self)
-        self.name.pack(fill='x', padx=18, pady=6)
-        ttk.Button(self, text='追加', style='Primary.Form.TButton', command=self.add).pack(anchor='e', padx=18)
-        self.listbox = tk.Listbox(self, bd=0, highlightthickness=1, highlightbackground='#cbd5e1',
-                                  font=('Yu Gothic UI', 11), selectbackground='#dbeafe', selectforeground='#1e3a8a')
-        self.listbox.pack(fill='both', expand=True, padx=18, pady=12)
-        buttons = ttk.Frame(self, style='Form.TFrame')
-        buttons.pack(fill='x', padx=18, pady=(0, 14))
-        ttk.Button(buttons, text='選択を削除', style='Danger.Form.TButton', command=self.remove).pack(side='left')
-        ttk.Button(buttons, text='閉じる', style='Secondary.Form.TButton', command=self.destroy).pack(side='right')
-        self.refresh()
-        self.show_ready(self.name)
-
-    def refresh(self):
-        self.listbox.delete(0, 'end')
-        for name in self.manager.payment_methods:
-            self.listbox.insert('end', name)
-
-    def add(self):
-        try:
-            self.manager.add_payment_method(self.name.get())
-        except (ValueError, OSError) as error:
-            messagebox.showerror('登録エラー', str(error), parent=self)
-            return
-        self.name.delete(0, 'end')
-        self.refresh()
-
-    def remove(self):
-        selected = self.listbox.curselection()
-        if selected:
-            try:
-                self.manager.remove_payment_method(self.listbox.get(selected[0]))
-            except OSError as error:
-                messagebox.showerror('保存エラー', str(error), parent=self)
-                return
-            self.refresh()

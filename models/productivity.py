@@ -23,8 +23,13 @@ RESTORE_HEADER = {
 
 class ProductivityMixin:
     MAX_RESTORE_POINTS = 50
-    SETTINGS_FIELDS = ('custom_columns', 'transaction_partners', 'subscriptions',
+    REQUIRED_SETTINGS = ('custom_columns', 'transaction_partners', 'subscriptions',
                        'payment_methods', 'subscription_runs', 'budgets')
+
+    @property
+    def SETTINGS_FIELDS(self):
+        # 必須の設定と、後から追加した設定（支払先リスト・締め日など。master_data）
+        return self.REQUIRED_SETTINGS + getattr(self, 'OPTIONAL_SETTINGS', ())
 
     # 通常のセル編集は数分に1回だけ復元ポイントを作る（毎回全データを書き出すと重い）。
     ROUTINE_SNAPSHOT_LABEL = '明細変更の直前'
@@ -120,7 +125,7 @@ class ProductivityMixin:
             if not isinstance(rows, list) or not all(isinstance(row, (list, tuple)) for row in rows):
                 raise ValueError('復元データの明細が不正です。')
         settings = state.get('settings')
-        if not isinstance(settings, dict) or any(name not in settings for name in self.SETTINGS_FIELDS):
+        if not isinstance(settings, dict) or any(name not in settings for name in self.REQUIRED_SETTINGS):
             raise ValueError('復元データの設定が不足しています。')
         months = {parsed[:2] for key in set(self.data) | set(state['data'])
                   if (parsed := self._parse_key(key))}
@@ -133,7 +138,9 @@ class ProductivityMixin:
         try:
             self.data = {key: [normalize(row) for row in rows] for key, rows in state['data'].items()}
             for name in self.SETTINGS_FIELDS:
-                setattr(self, name, set(settings[name]) if isinstance(previous_settings[name], set) else settings[name])
+                # 旧形式の復元ポイントに無い設定（支払先リストなど）は空にする
+                value = settings.get(name, type(previous_settings[name])())
+                setattr(self, name, set(value) if isinstance(previous_settings[name], set) else value)
             for year, month in months:
                 self._save_complete_month(year, month)
             self.save_settings()

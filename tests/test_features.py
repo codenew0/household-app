@@ -171,12 +171,12 @@ class FeatureTests(unittest.TestCase):
         self.manager.data = {'2026-7-1-7': rows}
         self.manager.save_data()
         self.manager.load_data()
-        self.assertEqual(self.manager.data['2026-7-1-7'], rows)
+        self.assertEqual(self.manager.data['2026-7-1-7'], [normalize(row) for row in rows])
         self.assertEqual(sum(map(cash_amount, rows)), 800)
         path = os.path.join(self.root_dir, 'roundtrip.csv')
         self.manager.export_csv(path, (2026, 7), (2026, 7), config.DefaultColumns.ITEMS)
         self.manager.import_csv(path, (2026, 7), (2026, 7), 'replace', 12)
-        self.assertEqual(self.manager.data['2026-7-1-7'], rows)
+        self.assertEqual(self.manager.data['2026-7-1-7'], [normalize(row) for row in rows])
         self.assertEqual(sum(int(item['amount']) for item in self.manager.search_transactions('')), 800)
         results = self.manager.search_transactions('カード')
         self.assertEqual(results[0]['gross_amount'], '1000')
@@ -223,7 +223,7 @@ class FeatureTests(unittest.TestCase):
 
     def test_old_three_field_rows_still_count_cash(self):
         self.assertEqual(cash_amount(['店', '1200', 'メモ']), 1200)
-        self.assertEqual(normalize(['店', '1200', 'メモ'])[3:], ['', '', '', ''])
+        self.assertEqual(normalize(['店', '1200', 'メモ'])[3:], ['', '', '', '', ''])
 
     def test_payment_methods_persist_and_delete_keeps_history(self):
         self.manager.add_payment_method('テストカード')
