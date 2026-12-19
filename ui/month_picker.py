@@ -84,6 +84,7 @@ class MonthPicker(ttk.Frame):
         self.year_next.pack(side='right')
         self.months_frame = ttk.Frame(panel, style=self.styles['TFrame'])
         self.months_frame.pack(fill='both', expand=True, padx=8, pady=(0, 8))
+        ttk.Button(panel, text='今月', command=self.today, style=self.styles['TButton']).pack(fill='x', padx=8, pady=(0, 6))
         popup.bind('<Escape>', lambda e: self.close() or 'break')
         popup.bind('<Button-1>', self.outside)
         self.render()

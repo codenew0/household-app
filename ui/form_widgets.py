@@ -1,14 +1,70 @@
 """共通の配色、固定フッター、支払方法の選択部品。"""
 import tkinter as tk
-from tkinter import ttk, messagebox
-from ui.base_dialog import BaseDialog
+from tkinter import ttk
+
+
+FORM_BG = '#f5f7fb'
+FORM_FONT = ('Yu Gothic UI', 10)
 
 
 def setup_form_styles(widget):
+    """同じTkテーマを使うダイアログ間でスタイルを共有する。"""
     style = ttk.Style(widget)
-    style.configure('Form.TFrame', background='#f5f7fb')
-    style.configure('Form.TLabel', background='#f5f7fb', foreground='#334155', font=('Yu Gothic UI', 10))
-    style.configure('Form.TCheckbutton', background='#f5f7fb', foreground='#334155', font=('Yu Gothic UI', 10))
+    if style.configure('Form.TFrame', 'background') == FORM_BG:
+        return
+    style.configure('Form.TFrame', background=FORM_BG)
+    style.configure('Form.TLabel', background=FORM_BG, foreground='#334155', font=FORM_FONT)
+    style.configure('Heading.Form.TLabel', foreground='#0f172a', font=(*FORM_FONT, 'bold'))
+    style.configure('Muted.Form.TLabel', foreground='#475569')
+    style.configure('Form.TLabelframe', background=FORM_BG, bordercolor='#cbd5e1',
+                    lightcolor=FORM_BG, darkcolor=FORM_BG, relief='solid', borderwidth=1)
+    style.configure('Form.TLabelframe.Label', background=FORM_BG, foreground='#1e293b',
+                    font=(*FORM_FONT, 'bold'))
+    style.configure('Form.TCheckbutton', background=FORM_BG, foreground='#334155', font=FORM_FONT)
+    style.map('Form.TCheckbutton', background=[('active', '#e2e8f0')],
+              foreground=[('disabled', '#64748b')])
+    for kind in ('TEntry', 'TCombobox', 'TSpinbox'):
+        key = 'Form.' + kind
+        style.configure(key, foreground='#1e293b', fieldbackground='white', background='white',
+                        bordercolor='#cbd5e1', lightcolor='white', darkcolor='white',
+                        arrowcolor='#475569', padding=(5, 4))
+        style.map(key, fieldbackground=[('disabled', '#e2e8f0'), ('readonly', 'white')],
+                  foreground=[('disabled', '#64748b')], bordercolor=[('focus', '#2563eb')],
+                  background=[('active', '#eff6ff'), ('readonly', 'white')])
+    # タブ自体はNotebookのままにし、キーボード移動・無効状態を維持する。
+    style.configure('Form.TNotebook', background=FORM_BG, borderwidth=0, tabmargins=0,
+                    lightcolor=FORM_BG, darkcolor=FORM_BG, bordercolor=FORM_BG)
+    style.configure('Form.TNotebook.Tab', padding=(13, 8), font=(*FORM_FONT, 'bold'),
+                    background='#e2e8f0', foreground='#334155')
+    style.map('Form.TNotebook.Tab',
+              background=[('disabled', FORM_BG), ('selected', '#2563eb'), ('active', '#dbeafe')],
+              foreground=[('disabled', '#64748b'), ('selected', 'white')],
+              padding=[('selected', (13, 8))], expand=[('selected', 0)])
+    # clamの立体枠の代わりに、同じ高さのフラットなタブを描く。
+    style.layout('Form.TNotebook.Tab', [
+        ('Notebook.fill', {'sticky': 'nswe', 'children': [
+            ('Notebook.padding', {'sticky': 'nswe', 'children': [
+                ('Notebook.focus', {'sticky': 'nswe', 'children': [
+                    ('Notebook.label', {'sticky': 'nswe'})]})]})]})])
+    for direction in ('Horizontal', 'Vertical'):
+        key = f'Form.{direction}.TScrollbar'
+        style.configure(key, background='#cbd5e1', troughcolor='#f1f5f9', arrowcolor='#475569',
+                        bordercolor='#f1f5f9', lightcolor='#cbd5e1', darkcolor='#cbd5e1', gripcount=0)
+        style.map(key, background=[('pressed', '#64748b'), ('active', '#94a3b8')])
+    style.configure('Form.Treeview.Heading', background='#e2e8f0', foreground='#334155',
+                    font=(*FORM_FONT, 'bold'), relief='flat', padding=(4, 6),
+                    bordercolor='#cbd5e1', lightcolor='#e2e8f0', darkcolor='#e2e8f0')
+    style.map('Form.Treeview.Heading', background=[('active', '#cbd5e1')])
+    style.configure('Form.Treeview', fieldbackground='white', background='white',
+                    bordercolor='#cbd5e1', lightcolor='white', darkcolor='white')
+    style.map('Form.Treeview', background=[('selected', '#dbeafe')],
+              foreground=[('selected', '#1e3a8a')])
+    style.configure('Form.TRadiobutton', background='white', foreground='#334155',
+                    font=FORM_FONT, padding=(12, 9), indicatormargin=(0, 0, 8, 0))
+    style.map('Form.TRadiobutton', background=[('selected', '#dbeafe'), ('active', '#eff6ff')],
+              foreground=[('selected', '#1e40af')], indicatorbackground=[('selected', '#2563eb')])
+    style.map('Warning.Form.TRadiobutton', background=[('selected', '#fee2e2'), ('active', '#fff1f2')],
+              foreground=[('selected', '#991b1b')], indicatorbackground=[('selected', '#dc2626')])
     for name, bg, fg, hover in (
             ('Primary', '#2563eb', '#ffffff', '#1d4ed8'),
             ('Secondary', '#e2e8f0', '#1e293b', '#cbd5e1'),
@@ -19,12 +75,18 @@ def setup_form_styles(widget):
                         font=('Yu Gothic UI', 10, 'bold'), borderwidth=0, relief='flat')
         style.map(key, background=[('disabled', '#e2e8f0'), ('active', hover)],
                   foreground=[('disabled', '#94a3b8'), ('active', fg)])
+    # 狭い場所に置く小さいボタン（余白が大きいと文字が隠れるため）
+    style.configure('Small.Form.TButton', background='#e2e8f0', foreground='#1e293b', padding=(8, 3),
+                    font=('Yu Gothic UI', 9), borderwidth=0, relief='flat')
+    style.map('Small.Form.TButton', background=[('active', '#cbd5e1')])
+    style.configure('Period.Form.TButton', background='white', foreground='#1e293b',
+                    font=(*FORM_FONT, 'bold'), padding=(12, 8), borderwidth=0, relief='flat')
+    style.map('Period.Form.TButton', background=[('active', '#dbeafe'), ('focus', '#e0ecff')],
+              foreground=[('active', '#1d4ed8')])
 
 
 def scrollable_form(dialog, split_image=False):
     """フッター領域を先に確保し、長いフォームだけをスクロールさせる。"""
-    setup_form_styles(dialog)
-    dialog.configure(bg='#f5f7fb')
     width = min(1000, dialog.winfo_screenwidth() - 60)
     height = min(800, dialog.winfo_screenheight() - 100)
     dialog.geometry(f'{width}x{height}')
@@ -42,7 +104,7 @@ def scrollable_form(dialog, split_image=False):
         panes.add(dialog.image_panel, weight=1)
         panes.add(right, weight=2)
         viewport = right
-    canvas = tk.Canvas(viewport, bg='#f5f7fb', highlightthickness=0)
+    canvas = tk.Canvas(viewport, bg=FORM_BG, highlightthickness=0)
     scrollbar = ttk.Scrollbar(viewport, orient='vertical', command=canvas.yview)
     scrollbar.pack(side='right', fill='y')
     canvas.pack(side='left', fill='both', expand=True)
@@ -60,24 +122,22 @@ def scrollable_form(dialog, split_image=False):
     return body, footer
 
 
-def polish_form(widget):
-    for child in widget.winfo_children():
-        if getattr(child, 'preserve_styles', False):
-            continue
-        if isinstance(child, ttk.Button):
-            text = child.cget('text')
-            kind = 'Danger' if '削除' in text else 'Primary' if any(w in text for w in ('保存', '登録', '追加', '読み込む')) else 'Secondary'
-            child.configure(style=kind + '.Form.TButton')
-        elif isinstance(child, ttk.Frame):
-            child.configure(style='Form.TFrame')
-        elif isinstance(child, ttk.Label):
-            child.configure(style='Form.TLabel')
-        elif isinstance(child, ttk.Checkbutton):
-            child.configure(style='Form.TCheckbutton')
-        polish_form(child)
+def apply_form_style(widget):
+    """個別に指定されたスタイルはそのままにして、未指定の部品だけを統一する。"""
+    if not isinstance(widget, ttk.Widget) or widget.cget('style'):
+        return
+    kind = widget.winfo_class()
+    if kind == 'TButton':
+        widget.configure(style='Secondary.Form.TButton')
+    elif kind == 'TScrollbar':
+        widget.configure(style=f"Form.{str(widget['orient']).title()}.TScrollbar")
+    elif kind in ('TFrame', 'TLabel', 'TCheckbutton', 'TRadiobutton', 'TLabelframe',
+                  'TNotebook', 'TEntry', 'TCombobox', 'TSpinbox', 'Treeview'):
+        widget.configure(style='Form.' + kind)
 
 
 def manage_payment_methods(parent, manager):
+    from ui.payment_methods_dialog import PaymentMethodsDialog
     dialog = PaymentMethodsDialog(parent, manager)
     parent.wait_window(dialog)
     if parent.winfo_exists():
@@ -88,10 +148,10 @@ class PaymentMethodPicker(ttk.Frame):
     def __init__(self, parent, manager):
         super().__init__(parent, style='Form.TFrame')
         self.manager = manager
-        self.combo = ttk.Combobox(self, state='readonly', width=19, postcommand=self.refresh)
+        self.combo = ttk.Combobox(self, state='readonly', width=14, postcommand=self.refresh)
         self.combo.pack(side='left', fill='x', expand=True)
-        ttk.Button(self, text='管理', width=5, style='Secondary.Form.TButton',
-                   command=self.manage).pack(side='left', padx=(6, 0))
+        ttk.Button(self, text='管理', style='Small.Form.TButton',
+                   command=self.manage).pack(side='left', padx=(4, 0))
         self.refresh()
 
     def refresh(self):
@@ -113,48 +173,3 @@ class PaymentMethodPicker(ttk.Frame):
 
     def insert(self, index, value):
         self.set(value)
-
-
-class PaymentMethodsDialog(BaseDialog):
-    def __init__(self, parent, manager):
-        super().__init__(parent, '支払方法の管理', 450, 400)
-        setup_form_styles(self)
-        self.manager = manager
-        self.configure(bg='#f5f7fb')
-        ttk.Label(self, text='支払方法を登録', style='Form.TLabel').pack(anchor='w', padx=18, pady=(18, 8))
-        self.name = ttk.Entry(self)
-        self.name.pack(fill='x', padx=18, pady=6)
-        ttk.Button(self, text='追加', style='Primary.Form.TButton', command=self.add).pack(anchor='e', padx=18)
-        self.listbox = tk.Listbox(self, bd=0, highlightthickness=1, highlightbackground='#cbd5e1',
-                                  font=('Yu Gothic UI', 11), selectbackground='#dbeafe', selectforeground='#1e3a8a')
-        self.listbox.pack(fill='both', expand=True, padx=18, pady=12)
-        buttons = ttk.Frame(self, style='Form.TFrame')
-        buttons.pack(fill='x', padx=18, pady=(0, 14))
-        ttk.Button(buttons, text='選択を削除', style='Danger.Form.TButton', command=self.remove).pack(side='left')
-        ttk.Button(buttons, text='閉じる', style='Secondary.Form.TButton', command=self.destroy).pack(side='right')
-        self.refresh()
-        self.show_ready(self.name)
-
-    def refresh(self):
-        self.listbox.delete(0, 'end')
-        for name in self.manager.payment_methods:
-            self.listbox.insert('end', name)
-
-    def add(self):
-        try:
-            self.manager.add_payment_method(self.name.get())
-        except (ValueError, OSError) as error:
-            messagebox.showerror('登録エラー', str(error), parent=self)
-            return
-        self.name.delete(0, 'end')
-        self.refresh()
-
-    def remove(self):
-        selected = self.listbox.curselection()
-        if selected:
-            try:
-                self.manager.remove_payment_method(self.listbox.get(selected[0]))
-            except OSError as error:
-                messagebox.showerror('保存エラー', str(error), parent=self)
-                return
-            self.refresh()

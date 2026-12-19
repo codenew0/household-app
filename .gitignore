@@ -2,9 +2,13 @@ build/
 dist/
 __pycache__/
 *.spec
+tests/*
+!tests/test_*.py
 .claude/
 
 # データフォルダ（サンプルは除外しない）
 household_json/*
 !household_json/settings.sample.json
-tests/
+
+# テストデータ（tools/make_sample_data.py で作成）
+sample_data/

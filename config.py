@@ -4,6 +4,7 @@
 """
 import os
 import sys
+import unicodedata
 from datetime import datetime
 
 # =====================================================
@@ -24,8 +25,12 @@ def get_app_path():
 # スクリプトのディレクトリを取得
 SCRIPT_DIR = get_app_path()
 
-# JSONファイルをスクリプトと同じディレクトリに保存
-JSON_DIR = os.path.join(SCRIPT_DIR, "household_json")
+# データの保存先。通常はアプリと同じフォルダの household_json。
+# 起動時の --data-dir（環境変数 HOUSEHOLD_DATA_DIR）で別フォルダを使える（テストデータ用）。
+DATA_DIR_ENV = "HOUSEHOLD_DATA_DIR"
+DEFAULT_JSON_DIR = os.path.join(SCRIPT_DIR, "household_json")
+JSON_DIR = os.path.abspath(os.environ[DATA_DIR_ENV]) if os.environ.get(DATA_DIR_ENV) else DEFAULT_JSON_DIR
+USING_OTHER_DATA_DIR = os.path.normcase(JSON_DIR) != os.path.normcase(DEFAULT_JSON_DIR)
 SETTINGS_FILE = os.path.join(JSON_DIR, "settings.json")
 
 # 新しいフォルダ構造のルートディレクトリ
@@ -44,8 +49,8 @@ class WindowConfig:
     """メインウィンドウの設定"""
     WIDTH = 1400
     HEIGHT = 1020
-    MIN_WIDTH = 1200
-    MIN_HEIGHT = 800
+    MIN_WIDTH = 900
+    MIN_HEIGHT = 600
     RESIZABLE = (True, True)
 
 # =====================================================
@@ -78,19 +83,15 @@ class TreeviewConfig:
     """Treeviewの表示設定"""
     # タグ設定
     TAG_TOTAL = "TOTAL"           # 合計行タグ
-    TAG_SUMMARY = "SUMMARY"       # まとめ行タグ
     TAG_NORMAL = "normal_row"     # 通常行(偶数)
     TAG_ODD = "odd_row"           # 通常行(奇数)
-    TAG_DUPLICATE = "duplicate"   # 重複データタグ
     TAG_SAT = "saturday"          # 土曜日タグ
     TAG_SUN = "sunday"            # 日曜日タグ
     
     # 背景色
     BG_TOTAL = "#fff3cd"         # 合計行背景色
-    BG_SUMMARY = "#d4edda"       # まとめ行背景色
     BG_NORMAL = "white"            # 通常行背景色
     BG_ODD = "#f8f9fa"           # 奇数行背景色
-    BG_DUPLICATE = "#ffcccc"     # 重複データ背景色
     BG_SAT = "#fffef7"           # 土曜日背景色
     BG_SUN = "#f8f8f2"           # 日曜日背景色
     
@@ -124,8 +125,7 @@ class DefaultColumns:
     
     # 特殊列のインデックス
     DATE_COLUMN_INDEX = 0        # 日付列のインデックス
-    INCOME_COLUMN_INDEX = 3      # 収入列のインデックス(まとめ行用)
-    EXPENSE_COLUMN_INDEX = 5     # 支出列のインデックス(まとめ行用)
+    INCOME_COLUMN_INDEX = 3      # 月の収入を保存するキー（日=0）の列番号
 
 # =====================================================
 # フォント設定
@@ -155,8 +155,8 @@ class DialogConfig:
     MIN_SIZE_RATIO = 0.75  # 最小サイズ比率
     
     # 個別ダイアログサイズ
-    TRANSACTION_WIDTH = 700
-    TRANSACTION_HEIGHT = 500
+    TRANSACTION_WIDTH = 1000
+    TRANSACTION_HEIGHT = 550
     
     CHART_WIDTH = 900
     CHART_HEIGHT = 600
@@ -175,20 +175,24 @@ def get_current_month():
     """現在の月を取得"""
     return datetime.now().month
 
+def parse_integer(text):
+    """金額・ポイント文字列を整数に変換する。不正な値はValueError。
+
+    全角数字・全角￥・カンマを受け付ける。空欄は0。
+    """
+    clean = unicodedata.normalize('NFKC', str(text if text is not None else ''))
+    clean = clean.replace(',', '').replace('¥', '').strip()
+    return int(clean) if clean else 0
+
+
 def parse_amount(amount_str):
     """
-    金額文字列を整数に変換する
-    
-    Args:
-        amount_str: 金額を表す文字列
-        
+    金額文字列を整数に変換する（表示・集計用）。
+
     Returns:
         int: パースされた金額(失敗時は0)
     """
-    if not amount_str:
-        return 0
     try:
-        clean_amount = str(amount_str).replace(',', '').replace('¥', '').strip()
-        return int(clean_amount) if clean_amount else 0
+        return parse_integer(amount_str)
     except ValueError:
         return 0
