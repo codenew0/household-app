@@ -50,3 +50,16 @@ class AddressIsNotDateTests(unittest.TestCase):
         lines = ['横浜市西区北幸12-5-3', '2026/12/18 10:21']
         self.assertEqual(detect_date(lines, datetime.date(2026, 12, 19)), datetime.date(2026, 12, 18))
         self.assertEqual(detect_date(['26-12-18'], datetime.date(2026, 12, 19)), datetime.date(2026, 12, 18))
+
+
+class TotalFromCashTests(unittest.TestCase):
+    def test_total_comes_from_paid_minus_change_when_total_label_is_unread(self):
+        lines = ['牛乳 238', '¥1, 274', 'お預り ¥2, 000', 'お釣り ¥726']
+        self.assertEqual(detect_total(lines), 1274)
+
+    def test_paid_and_change_on_the_next_line(self):
+        self.assertEqual(detect_total(['お預り', '¥5,000', 'お釣', '¥1,200']), 3800)
+
+    def test_total_label_still_wins_and_missing_change_gives_none(self):
+        self.assertEqual(detect_total(['合計 ¥2,340', 'お預り ¥3,000', 'お釣 ¥600']), 2340)
+        self.assertIsNone(detect_total(['お預り ¥3,000']))

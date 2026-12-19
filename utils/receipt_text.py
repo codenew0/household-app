@@ -93,7 +93,29 @@ def detect_total(lines):
                 return number
             if fallback is None:
                 fallback = number
+    if fallback is None:
+        # 「合計」の文字を読めなくても、お預り − お釣り で合計が分かる（現金払いのレシート）
+        paid, change = _labelled_amount(compact, _PAID), _labelled_amount(compact, _CHANGE)
+        if paid is not None and change is not None and paid > change:
+            return paid - change
     return fallback
+
+
+_PAID = re.compile(r'お?預[りか]り?(?:金額)?')
+_CHANGE = re.compile(r'お?釣り?(?:銭)?')
+
+
+def _labelled_amount(compact, label):
+    """「お預り ¥2,000」のように、見出しの後（同じ行か次の行）にある金額。"""
+    for i, text in enumerate(compact):
+        match = label.match(text)
+        if not match:
+            continue
+        value = text[match.end():] or (compact[i + 1] if i + 1 < len(compact) else '')
+        amount = _AMOUNT.fullmatch(value)
+        if amount:
+            return int(amount.group(1).replace(',', ''))
+    return None
 
 
 _DATES = (

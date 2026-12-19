@@ -97,10 +97,31 @@ def parse_layout(layout):
     return dict(items=candidates, other=other, raw=[line['text'] for line in layout['lines']])
 
 
+def name_noise(name):
+    """品名らしくない文字（記号・語中の空白）の数。誤認識ほど多くなる。"""
+    text = unicodedata.normalize('NFKC', name or '').strip()
+    return len(re.findall(r'[^ぁ-んァ-ヶー一-龠々A-Za-z0-9]', text))
+
+
+def choose_name(item, stretched):
+    """横に引き伸ばした画像の読み取り（感熱紙の細い文字向け）を採用するか決める。
+    鮮明なレシートでは引き伸ばすと崩れるため、元の2回の読み取りが一致していれば、
+    引き伸ばした方が明らかにきれいな場合だけ置き換える。(採用する名前, もう一方) を返す。"""
+    current = item['name']
+    agreed = compact(current) == compact(item.get('first_name', current))
+    if agreed:
+        use_stretched = name_noise(stretched) < name_noise(current)
+    else:
+        use_stretched = name_noise(stretched) <= name_noise(current)
+    return (stretched, current) if use_stretched else (current, stretched)
+
+
 def recognize_products(path):
     from utils.receipt_ocr import recognize_layout
     layout = recognize_layout(path)
     parsed = parse_layout(layout)
+    for item in parsed['items']:
+        item['first_name'] = item['name']
     if parsed['items']:
         try:
             refined = recognize_layout(path, [item['bounds'] for item in parsed['items']])
@@ -162,8 +183,7 @@ def _refine_preprocessed(path, layout, parsed):
             names = [w for w in words if w['x'] / second['width'] < boundary]
             prices = [w for w in words if w['x'] / second['width'] >= boundary]
             if names:
-                item['alternative_name'] = item['name']
-                item['name'] = join_words(names)
+                item['name'], item['alternative_name'] = choose_name(item, join_words(names))
             candidate = amount(''.join(w['text'] for w in sorted(prices, key=lambda w: w['x'])))
             if candidate is not None:
                 if item['amount'] is None:

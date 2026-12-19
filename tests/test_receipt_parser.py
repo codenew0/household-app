@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from utils.receipt_parser import amount, parse_layout, recognize_products
+from utils.receipt_parser import amount, choose_name, parse_layout, recognize_products
 
 
 def line(text, x, y, width=100):
@@ -76,6 +76,19 @@ class ReceiptParserTests(unittest.TestCase):
     def test_no_guessed_price_when_only_header(self):
         result = parse_layout({'width': 1000, 'height': 800, 'lines': [line('2020年4月24日', 100, 10)]})
         self.assertEqual(result['items'], [])
+
+
+class StretchedNameChoiceTests(unittest.TestCase):
+    def test_agreeing_clear_reads_are_not_replaced_by_a_broken_stretched_read(self):
+        item = {'name': '牛乳', 'first_name': '牛乳'}
+        self.assertEqual(choose_name(item, '牛 し'), ('牛乳', '牛 し'))
+        self.assertEqual(choose_name({'name': '鶏むね肉', 'first_name': '鶏むね肉'}, '鳥む、オ2肉')[0], '鶏むね肉')
+
+    def test_stretched_read_is_used_when_it_is_cleaner(self):
+        # 感熱紙の細い文字: 元の読み取りが崩れていれば引き伸ばした方を採用する
+        self.assertEqual(choose_name({'name': 'ﾌﾞ・ﾀ、ﾆｸ', 'first_name': 'ﾌﾞ・ﾀ、ﾆｸ'}, 'ﾌﾞﾀﾆｸ')[0], 'ﾌﾞﾀﾆｸ')
+        # 2回の読み取りが食い違うときは、同程度なら引き伸ばした方
+        self.assertEqual(choose_name({'name': 'ﾄﾘﾑﾈ', 'first_name': 'ﾄﾘﾈ'}, 'ﾄﾘﾓﾓ')[0], 'ﾄﾘﾓﾓ')
 
 
 if __name__ == '__main__':
