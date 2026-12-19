@@ -2,9 +2,8 @@
 """
 Treeview用のツールチップ機能
 """
-import re
 import tkinter as tk
-from models.transactions import cash_amount, describe
+from models.transactions import cash_amount, describe, is_pending
 
 
 class TreeviewTooltip:
@@ -52,29 +51,10 @@ class TreeviewTooltip:
             self._hide_tooltip()
             return
 
-        row_values = self.treeview.item(item, 'values')
-        if not row_values:
-            self._hide_tooltip()
-            return
-
-        cell_value = str(row_values[col_index]).strip() if col_index < len(row_values) else ""
-        if not cell_value or cell_value == "0":
-            self._hide_tooltip()
-            return
-
-        items = self.treeview.get_children()
-        if not items:
-            self._hide_tooltip()
-            return
-
-        if item == items[-1]:  # 合計行
+        if item == 'total':
             self._show_total_tooltip(event, col_index)
         else:
-            m = re.search(r'\d+', str(row_values[0]))
-            if m:
-                self._show_detail_tooltip(event, int(m.group()), col_index)
-            else:
-                self._hide_tooltip()
+            self._show_detail_tooltip(event, int(item), col_index)
         if self.tooltip_window is not None:
             self.current_item = item
             self.current_column = column
@@ -91,6 +71,8 @@ class TreeviewTooltip:
         lines = []
         total = 0
 
+        if any(map(is_pending, data_list)):
+            lines.append('● 未確定を含みます。表の金額は確定分のみです。')
         for row in data_list:
             if len(row) >= 3:
                 partner = str(row[0]).strip() if row[0] else "(未入力)"
@@ -98,7 +80,7 @@ class TreeviewTooltip:
                 amount = cash_amount(row)
                 total += amount
 
-                line = f"• {partner}: ¥{amount:,}"
+                line = f"• {partner}: ¥{cash_amount(row, include_pending=True):,}"
                 if detail:
                     line += f" ({detail})"
                 lines.append(line)
@@ -113,14 +95,17 @@ class TreeviewTooltip:
         """合計行のツールチップを表示"""
         all_columns = self.parent_app.get_all_columns()
         column_name = all_columns[col_index] if col_index < len(all_columns) else "不明"
-        daily = self.parent_app.data_manager.daily_spending(
-            self.parent_app.current_year, self.parent_app.current_month)
+        summary = self.parent_app.month_summary
+        if not summary.categories[col_index]:
+            self._hide_tooltip()
+            return
+        daily = summary.daily
         days = sorted((day, amount) for (day, column), amount in daily.items()
                       if column == col_index and amount != 0)
         if not days:
             self._hide_tooltip()
             return
-        lines = [f"【{column_name}の内訳】"]
+        lines = [f"【{column_name}の内訳】", "ダブルクリックで確定明細を表示"]
         lines.extend(f"{day}日: ¥{amount:,}" for day, amount in days[:10])
         if len(days) > 10:
             lines.append(f"... 他{len(days) - 10}日分")
@@ -147,7 +132,7 @@ class TreeviewTooltip:
 
                 total += amount
                 received = f"{row[7]}日 " if len(row) > 7 and row[7] else ""
-                line = f"• {received}{source}: ¥{amount:,}"
+                line = f"• {received}{source}: ¥{cash_amount(row, include_pending=True):,}"
                 if detail:
                     line += f" ({detail})"
                 lines.append(line)
@@ -161,8 +146,7 @@ class TreeviewTooltip:
     def _show_expense_tooltip(self, event):
         """支出合計のツールチップを表示"""
         all_columns = self.parent_app.get_all_columns()
-        spending = self.parent_app.data_manager.monthly_spending(
-            self.parent_app.current_year, self.parent_app.current_month)
+        spending = self.parent_app.month_summary.categories
         lines = ["【支出の内訳】"]
         grand_total = 0
         for col_index in range(1, len(all_columns)):

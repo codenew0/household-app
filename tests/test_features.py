@@ -50,17 +50,16 @@ class FeatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_clipboard(json.dumps([cell]))
 
-    def test_transaction_settings_failure_restores_disk_and_memory(self):
+    def test_transaction_save_failure_restores_disk_and_memory(self):
         key = '2026-7-1-1'
         before = [normalize(['旧店舗', '100', ''])]
         self.manager.data[key] = before
         self.manager.save_transaction(key)
-        with patch.object(self.manager, 'save_settings', side_effect=[OSError('disk full'), None]):
+        with patch.object(self.manager, 'save_transactions', side_effect=[OSError('disk full'), None]):
             with self.assertRaises(OSError):
-                self.manager.apply_transaction_changes(
-                    {key: [normalize(['新店舗', '200', ''])]}, remember_partners=True)
+                self.manager.apply_transaction_changes({key: [normalize(['新店舗', '200', ''])]})
         self.assertEqual(self.manager.data[key], before)
-        self.assertNotIn('新店舗', self.manager.transaction_partners)
+        self.assertNotIn('新店舗', self.manager.get_transaction_partners_list())
         other = DataManager(json_dir=self.root_dir)
         other.load_data()
         self.assertEqual(other.data[key], before)
@@ -74,6 +73,47 @@ class FeatureTests(unittest.TestCase):
         other = DataManager(json_dir=self.root_dir)
         other.load_data()
         self.assertEqual(other.data, changes)
+
+    def test_batch_save_converts_only_affected_days_in_one_scan(self):
+        manager = self.manager
+        manager.data = {f'2026-{month}-{day}-{column}': [validate(['店', '100'])]
+                        for month in range(1, 13) for day in range(1, 29) for column in (1, 2)}
+        with patch.object(manager, 'iter_cells', wraps=manager.iter_cells) as scan, \
+                patch.object(manager, '_to_new_format_transaction', wraps=manager._to_new_format_transaction) as convert:
+            manager.save_transactions(['2026-1-2-1', '2026-12-3-2'], create_snapshot=False)
+            scan.assert_called_once()
+            self.assertEqual(convert.call_count, 4)
+        other = DataManager(json_dir=self.root_dir)
+        other.load_data()
+        self.assertEqual(set(other.data), {'2026-1-2-1', '2026-1-2-2', '2026-12-3-1', '2026-12-3-2'})
+
+    def test_recurring_since_keeps_original_number_and_month_end(self):
+        manager = self.manager
+        item = manager.save_subscription('分割', '店', '100', 31, '現金', '2020-02-01',
+                                         kind='分割払い', interval_months=6, payment_count=10)
+        schedule = manager.iter_recurring_payment_dates(item, since=datetime.date(2023, 9, 1))
+        self.assertEqual(list(schedule), [(9, datetime.date(2024, 2, 29)), (10, datetime.date(2024, 8, 31))])
+
+    def test_second_month_failure_restores_only_written_month(self):
+        before = {f'2026-{month}-1-1': [validate(['店', '100'])] for month in (6, 7, 8)}
+        self.manager.apply_transaction_changes(before)
+        save_month = self.manager._save_month_data
+        attempts = []
+
+        def fail_in_july(year, month, days):
+            attempts.append(month)
+            if month == 7:
+                raise OSError('July unavailable')
+            save_month(year, month, days)
+
+        with patch.object(self.manager, '_save_month_data', side_effect=fail_in_july):
+            with self.assertRaisesRegex(OSError, 'July unavailable'):
+                self.manager.apply_transaction_changes({key: [] for key in before})
+        self.assertEqual(attempts, [6, 7, 6])
+        self.assertEqual(self.manager.data, before)
+        other = DataManager(json_dir=self.root_dir)
+        other.load_data()
+        self.assertEqual(other.data, before)
 
     def test_snapshot_reads_explicit_storage_paths(self):
         other = DataManager(json_dir=os.path.join(self.root_dir, 'separate'))
@@ -193,6 +233,53 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(self.manager.data, {})
         self.assertEqual(self.manager.subscription_runs, set())
         self.assertEqual(self.manager.generate_due_subscriptions(datetime.date(2026, 1, 31)), 1)
+
+    def test_idle_subscription_check_skips_history_and_saves(self):
+        self.subscription()
+        today = datetime.date(2026, 1, 31)
+        self.assertEqual(self.manager.generate_due_subscriptions(today), 1)
+        with patch.object(self.manager, 'data') as data, \
+                patch.object(self.manager, 'save_settings') as settings, \
+                patch.object(self.manager, 'save_transactions') as transactions, \
+                patch('models.data_manager.copy.deepcopy') as copied:
+            self.assertEqual(self.manager.generate_due_subscriptions(today), 0)
+            data.values.assert_not_called()
+            copied.assert_not_called()
+            settings.assert_not_called()
+            transactions.assert_not_called()
+
+    def test_subscription_settings_error_rolls_back_and_retry_keeps_one_of_each(self):
+        key = '2026-1-31-7'
+        today = datetime.date(2026, 1, 31)
+        self.subscription()
+        self.manager.save_subscription('音楽', '音楽会社', '500', 31, 'カード', '2026-01-01')
+        self.manager.apply_transaction_changes({key: [validate(['既存', '200'])]})
+        with patch.object(self.manager, 'save_settings', side_effect=OSError('disk')):
+            with self.assertRaises(OSError):
+                self.manager.generate_due_subscriptions(today)
+        self.assertFalse(self.manager.subscription_runs)
+        self.assertEqual(len(self.manager.data[key]), 1)
+        other = DataManager(json_dir=self.root_dir)
+        other.load_data()
+        self.assertEqual(other.data, self.manager.data)
+        self.assertEqual(self.manager.generate_due_subscriptions(today), 2)
+        other.load_data()
+        other.load_settings()
+        self.assertEqual(other.generate_due_subscriptions(today), 0)
+        self.assertEqual([row[0] for row in other.data[key]], ['既存', '配信会社', '音楽会社'])
+        self.assertEqual(other.cell_total(key), 200)
+
+    def test_interrupted_registration_recovers_id_even_if_cell_changed(self):
+        item = self.subscription()
+        occurrence = item['id'] + ':2026-01'
+        self.manager.apply_transaction_changes({
+            '2026-1-30-2': [validate(['移動済み', '1000', '', '0', '', PENDING, occurrence])]})
+        self.assertEqual(self.manager.generate_due_subscriptions(datetime.date(2026, 1, 31)), 0)
+        other = DataManager(json_dir=self.root_dir)
+        other.load_settings()
+        other.load_data()
+        self.assertEqual(other.subscription_runs, {occurrence})
+        self.assertEqual(list(other.data), ['2026-1-30-2'])
 
     def test_recurring_payment_interval_category_and_start_anchor(self):
         self.manager.save_subscription(

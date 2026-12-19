@@ -16,14 +16,20 @@ import unicodedata
 from models.statements import parse_date, parse_money, clean
 
 # メールの書式のひな形。項目名（「ご利用日時：」の「ご利用日時」など）で値を探す。
+# JCB: 「ショッピングご利用のお知らせ」（利用時）と「（売上到着分）…」（利用時に通知されなかった分、
+#      1通に複数件）の2種類。項目は【ご利用日時(日本時間)】【ご利用日】【ご利用金額】【ご利用先】。
+# 三井住友カード: 毎月の「お支払い金額のお知らせ」には利用明細が無いため、利用明細CSVで照合する。
+#      利用ごとの通知（ご利用通知サービス）を設定している場合だけ、このひな形で読める。
 MAIL_PRESETS = {
-    '三井住友カード': {'sender': 'statement@vpass.ne.jp',
-                 'date': ['ご利用日時', 'ご利用日'], 'description': ['ご利用先'], 'amount': ['ご利用金額']},
+    'JCBカード': {'sender': 'mail@qa.jcb.co.jp',
+               'date': ['ご利用日時', 'ご利用日'], 'description': ['ご利用先'], 'amount': ['ご利用金額']},
+    '三井住友カード（ご利用通知）': {'sender': 'vpass.ne.jp',
+                       'date': ['ご利用日時', 'ご利用日'], 'description': ['ご利用先'], 'amount': ['ご利用金額']},
     'その他（項目名を指定）': {'sender': '', 'date': ['利用日'], 'description': ['利用先'], 'amount': ['利用金額']},
 }
 DEFAULT_SETTINGS = {'host': 'imap.gmail.com', 'port': 993, 'user': '', 'folder': 'INBOX',
-                    'preset': '三井住友カード', 'sender': MAIL_PRESETS['三井住友カード']['sender'],
-                    'labels': MAIL_PRESETS['三井住友カード'], 'days': 45, 'method': '', 'password': ''}
+                    'preset': 'JCBカード', 'sender': MAIL_PRESETS['JCBカード']['sender'],
+                    'labels': MAIL_PRESETS['JCBカード'], 'days': 45, 'method': '', 'password': ''}
 
 _MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 
@@ -90,8 +96,9 @@ def message_text(message):
 def parse_usage_text(text, labels, source):
     """本文から 項目名：値 を読み、利用1件ごとの明細にする（1通に複数件あってもよい）。"""
     def pattern(names):
-        return re.compile(r'(?:' + '|'.join(re.escape(unicodedata.normalize('NFKC', n)) for n in names)
-                          + r')\s*[:：]?\s*(.+)')
+        # 「ご利用金額：1,234円」「【ご利用金額】 1,234円」「【ご利用日時(日本時間)】 2026/11/20 20:00」の形
+        return re.compile(r'[【\[]?\s*(?:' + '|'.join(re.escape(unicodedata.normalize('NFKC', n)) for n in names)
+                          + r')\s*(?:\([^)]*\))?\s*[】\]]?\s*[:：]?\s*(.+)')
     finders = {key: pattern(labels[key]) for key in ('date', 'description', 'amount')}
     rows, current = [], {}
     for line in unicodedata.normalize('NFKC', text).splitlines():
@@ -124,7 +131,7 @@ def fetch_usage(settings, password, since, progress=None):
 
     Returns: (rows, checked_count, unreadable_subjects)
     """
-    labels = settings.get('labels') or MAIL_PRESETS['三井住友カード']
+    labels = settings.get('labels') or MAIL_PRESETS['JCBカード']
     source = settings.get('preset') or 'メール'
     criteria = ['SINCE', f'{since.day:02d}-{_MONTHS[since.month - 1]}-{since.year}']
     if settings.get('sender'):

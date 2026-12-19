@@ -1,13 +1,30 @@
 """メイン表で扱うクリップボード形式の解析。"""
 import json
+import uuid
 
-from models.transactions import validate
+from models.transactions import RECEIPT_PREFIX, validate
 
 
 PLAIN_AMOUNT = "plain_amount"
 DETAIL_ROWS = "detail_rows"
 CELL_BLOCK = "cell_block"
 EMPTY = "empty"
+
+
+def copied_rows(rows, receipt_ids=None):
+    """複製した明細は元の定期支払いやカード照合グループから切り離す。"""
+    if receipt_ids is None:
+        receipt_ids = {}
+    result = []
+    for raw in rows:
+        row = validate(raw)
+        identity = row[6]
+        if identity.startswith(RECEIPT_PREFIX):
+            row[6] = receipt_ids.setdefault(identity, RECEIPT_PREFIX + uuid.uuid4().hex)
+        else:
+            row[6] = ''
+        result.append(row)
+    return result
 
 
 def decode_clipboard(text):

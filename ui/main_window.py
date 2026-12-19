@@ -4,9 +4,9 @@
 家計管理アプリケーションのメインUI
 """
 import tkinter as tk
-from models.transactions import is_pending
+from models.transactions import cash_amount, is_pending
 from models.clipboard import (
-    decode_clipboard, PLAIN_AMOUNT, DETAIL_ROWS, CELL_BLOCK,
+    copied_rows, decode_clipboard, PLAIN_AMOUNT, DETAIL_ROWS, CELL_BLOCK,
 )
 import json
 from tkinter import ttk, messagebox
@@ -20,11 +20,13 @@ from models.data_manager import DataManager
 from ui.tooltip import TreeviewTooltip
 from ui.transaction_dialog import TransactionDialog
 from ui.search_dialog import SearchDialog
-from ui.chart_dialog import ChartDialog
 from ui.csv_dialog import CsvDialog
 from ui.subscription_dialog import SubscriptionDialog
 from ui.receipt_dialog import ReceiptDialog
-from ui.base_dialog import BaseDialog
+from ui.base_dialog import BaseDialog, column_widths, restore_widths
+from ui.review_dialogs import ReviewDialog, ClosingDialog
+from ui.insights_dialogs import PaymentCalendarDialog, SpendingAnalysisDialog
+from models.insights import monthly_forecast, summarize_month
 from ui.productivity_dialogs import LedgerListDialog, BudgetDialog, RecoveryDialog
 from ui.month_picker import MonthPicker
 from ui.partner_dialog import PartnerListDialog
@@ -39,7 +41,16 @@ import config
 import os
 import copy
 import datetime
-import re
+
+
+def open_chart(parent, app):
+    """図表専用の依存ライブラリは、利用時にだけ読み込む。"""
+    try:
+        from ui.chart_dialog import ChartDialog
+    except ImportError as error:
+        messagebox.showerror('図表を開けません', f'図表には matplotlib が必要です。\n{error}', parent=parent)
+        return
+    return ChartDialog(parent, app)
 
 
 class MainWindow:
@@ -77,9 +88,9 @@ class MainWindow:
 
         # 元に戻す機能用
         self.undo_stack = []  # 操作履歴 [(action_type, data), ...]
+        self.redo_stack = []
         self.max_undo_count = 50  # 最大保持数
 
-        self.current_month_button = None
         self._shown_period = None
         self._subscription_error = None
         self._suppress_click = False
@@ -88,9 +99,9 @@ class MainWindow:
         self._setup_window()
         self._load_data()
         self._create_ui()
+        self._check_subscriptions()
         self._show_month(self.current_month)
         self._select_initial_cell()
-        self._check_subscriptions()
         self._tracking_job = self.root.after(500, self._start_window_tracking)
 
         # ウィンドウクローズ時の処理を設定
@@ -105,6 +116,7 @@ class MainWindow:
         self.root.bind('<Control-v>', self._paste_cells)
         self.root.bind('<Delete>', self._delete_cells)
         self.root.bind('<Control-z>', self._undo)
+        self.root.bind('<Control-y>', self._redo)
 
     def _get_color_theme(self):
         """カラーテーマを取得"""
@@ -124,8 +136,10 @@ class MainWindow:
     def _check_subscriptions(self):
         try:
             # 編集中のダイアログと自動生成が同じセルを更新しないようにする。
-            if self.root.grab_current() is None:
-                if self.data_manager.generate_due_subscriptions():
+            # 支払日は日単位。当日分の確認済みなら、日付が変わるか設定が変わるまで待つ。
+            today = datetime.date.today()
+            if self.data_manager.last_subscription_check != today and self.root.grab_current() is None:
+                if self.data_manager.generate_due_subscriptions(today) and self._shown_period is not None:
                     self._show_month(self.current_month)
                 self._subscription_error = None
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -146,6 +160,13 @@ class MainWindow:
             title += f"　［別データ: {self.data_manager.JSON_DIR}］"
         self.root.title(title)
         self.window_state_path = os.path.join(self.data_manager.JSON_DIR, window_state.FILE_NAME)
+        self.view_path = os.path.join(self.data_manager.JSON_DIR, 'views.json')
+        try:
+            with open(self.view_path, encoding='utf-8') as stream:
+                views = json.load(stream)
+            self.root.dialog_views = {k: v for k, v in views.items() if isinstance(v, dict)}
+        except (ValueError, OSError, AttributeError):
+            self.root.dialog_views = {}
         self._window_tracking = False
         self._window_changed = False
         self._restore_zoomed = False
@@ -218,6 +239,8 @@ class MainWindow:
         try:
             if os.path.exists(self.window_state_path):
                 os.remove(self.window_state_path)
+            self.root.dialog_views.clear()
+            self._reset_all_column_widths()
         except OSError as error:
             messagebox.showerror('ウィンドウサイズ', str(error), parent=self.root)
             return
@@ -309,24 +332,19 @@ class MainWindow:
                 'データ読み込みの警告', '\n\n'.join(self.data_manager.load_warnings),
                 parent=self.root)
 
-    def _save_data(self):
-        """データと設定を保存する"""
-        self.data_manager.save_data()
-        self.data_manager.save_settings()
-
     def _on_closing(self):
-        """ウィンドウが閉じられる時の処理"""
-        try:
-            self._save_data()
-        except OSError as error:
-            logger.error('終了前の保存に失敗: %s', error)
-            if not messagebox.askyesno(
-                    '保存エラー',
-                    f'終了前の保存に失敗しました。\n{error}\n\n'
-                    '保存せずに終了しますか？（保存できなかった変更は失われます）',
-                    icon='warning', parent=self.root):
-                return
+        """ウィンドウが閉じられる時の処理。
+
+        明細・設定は操作のたびに保存済みなので、ここでは保存し直さない。
+        （開いている間に別の方法で更新されたデータを、起動時の古い内容で上書きしないため）
+        終了時のバックアップとウィンドウサイズだけを保存する。
+        """
         self.data_manager.save_backup()
+        try:
+            self.root.dialog_views['main'] = column_widths(self.tree)
+            self.data_manager._write_json(self.view_path, self.root.dialog_views)
+        except (OSError, tk.TclError) as error:
+            logger.error('表示設定の保存に失敗: %s', error)
         self._save_window_state()
         self.root.after_cancel(self._tracking_job)
         self.root.destroy()
@@ -346,7 +364,7 @@ class MainWindow:
         header_inner.pack(fill=tk.X, padx=15, pady=8)
         header_inner.grid_columnconfigure(1, weight=1)
 
-        # 左: 年月の移動と月ボタン / 右: 検索・図表・CSV・明細一覧
+        # 左: 年月の移動と月ボタン / 右: 明細検索・図表・CSV
         # 幅が足りない時は右側のボタンを2段目へ回す（_layout_header）
         self.header_left = tk.Frame(header_inner, bg=self.colors['bg_secondary'])
         self.header_actions = tk.Frame(header_inner, bg=self.colors['bg_secondary'])
@@ -356,7 +374,6 @@ class MainWindow:
         self._create_search_button(self.header_actions)
         self._create_chart_button(self.header_actions)
         self._create_csv_button(self.header_actions)
-        self._create_current_month_button(self.header_actions)
         self._header_wrapped = None
         self.header_left.grid(row=0, column=0, sticky='w')
         header_inner.bind('<Configure>', lambda event: self._layout_header(event.width))
@@ -394,7 +411,7 @@ class MainWindow:
         self.summary_boxes = {}
         self.summary_values = {}
         tooltips = {'income': '_show_income_tooltip', 'expense': '_show_expense_tooltip'}
-        for key, title in (('income', '今月の収入'), ('expense', '今月の支出'), ('balance', '収支')):
+        for key, title in (('income', '収入'), ('expense', '確定支出'), ('balance', '確定収支')):
             box = tk.Frame(inner, bg=box_bg, padx=14, pady=6)
             box.pack(side=tk.LEFT, padx=(0, 10))
             caption = tk.Label(box, text=title, font=('Yu Gothic UI', 10), bg=box_bg,
@@ -412,6 +429,9 @@ class MainWindow:
         for widget in self.summary_boxes['income']:
             widget.configure(cursor='hand2')
             widget.bind('<Button-1>', lambda e: self.open_income_dialog())
+        for widget in self.summary_boxes['expense']:
+            widget.configure(cursor='hand2')
+            widget.bind('<Button-1>', lambda e: self._open_spending())
         ttk.Button(inner, text='💴 収入を入力', style='Accent.TButton',
                    command=self.open_income_dialog).pack(side=tk.LEFT, padx=(4, 0))
         self.key_hint = tk.Label(inner, text='矢印キーでセル移動・Shift+矢印で範囲選択・Enterで明細入力',
@@ -427,6 +447,35 @@ class MainWindow:
             elif not self.key_hint.winfo_ismapped():
                 self.key_hint.pack(side=tk.RIGHT)
         inner.bind('<Configure>', fit_hint)
+
+        info = tk.Frame(bar, bg=bg)
+        info.pack(fill='x', padx=15, pady=(0, 6))
+        self.period_status = tk.Label(info, bg=bg, fg=self.colors['text_secondary'], cursor='hand2')
+        self.period_status.pack(side='left')
+        self.period_status.bind('<Button-1>', lambda e: ClosingDialog(self.root, self))
+        self.pending_total = tk.Label(info, bg=bg, fg=self.colors['accent_red'], cursor='hand2')
+        self.pending_total.pack(side='left', padx=10)
+        self.pending_total.bind('<Button-1>', lambda e: LedgerListDialog(
+            self.root, self, pending=True, expenses_only=True, year=self.current_year, month=self.current_month))
+        self.projection = tk.Label(info, bg=bg, fg=self.colors['text_primary'], cursor='hand2', anchor='w')
+        self.projection.pack(side='left', fill='x', expand=True)
+        self.projection.bind('<Button-1>', lambda e: PaymentCalendarDialog(self.root, self))
+        self.selection_stats = tk.Label(bar, bg=bg, fg=self.colors['text_primary'], anchor='e')
+        for group in (self.summary_boxes['expense'], self.summary_boxes['income'],
+                      (self.period_status,), (self.pending_total,), (self.projection,)):
+            base = group[0].cget('bg')
+            for widget in group:
+                widget.bind('<Enter>', lambda e, widgets=group: self._highlight(widgets, self.colors['hover']), add=True)
+                widget.bind('<Leave>', lambda e, widgets=group, color=base: self._highlight(widgets, color), add=True)
+
+    @staticmethod
+    def _highlight(widgets, color):
+        for widget in widgets:
+            widget.configure(bg=color)
+
+    def _open_spending(self, category=None):
+        self.tooltip._hide_tooltip()
+        LedgerListDialog(self.root, self, category=category, expenses_only=True, confirmed_only=True)
 
     def income_key(self):
         return f"{self.current_year}-{self.current_month}-0-{DefaultColumns.INCOME_COLUMN_INDEX}"
@@ -450,28 +499,37 @@ class MainWindow:
         """機能を用途別にまとめたメニューバーを作成する。"""
         self.menu_bar = tk.Menu(self.root)
         sections = (
-            ('データ', (
-                ('CSVインポート・エクスポート…', CsvDialog, ''),
+            ('ファイル', (
+                ('家計CSVを取り込む…', lambda p, app: CsvDialog(p, app, mode='import'), ''),
+                ('家計CSVを書き出す…', lambda p, app: CsvDialog(p, app, mode='export'), ''),
                 ('バックアップから復元…', RecoveryDialog, ''),
+                ('終了', lambda p, app: app._on_closing(), ''),
             )),
-            ('入力・管理', (
+            ('入力', (
                 ('この月の収入…', lambda parent, app: app.open_income_dialog(), ''),
-                ('未確定の一括確認…', lambda parent, app: LedgerListDialog(parent, app, pending=True), ''),
-                ('明細の取り込み・照合（入力漏れの確認）…', ReconcileDialog, ''),
-                ('支払先の管理…', PartnerListDialog, ''),
-                ('支払方法・締め日の管理…', lambda parent, app: PaymentMethodsDialog(parent, app.data_manager), ''),
                 ('レシートOCR…', ReceiptDialog, ''),
                 ('定期支払い…', SubscriptionDialog, ''),
+                ('未確定の一括確認…', lambda parent, app: LedgerListDialog(parent, app, pending=True), ''),
             )),
-            ('表示', (
-                ('ウィンドウサイズを既定に戻す', lambda parent, app: app.reset_window_size(), ''),
+            ('明細・検索', (
+                ('明細検索（全期間）…', SearchDialog, 'Ctrl+F'),
+                ('要確認一覧…', ReviewDialog, ''),
             )),
-            ('検索・分析', (
-                ('検索…', SearchDialog, 'Ctrl+F'),
-                ('明細一覧…', LedgerListDialog, ''),
-                ('予算・残額・前月比較…', BudgetDialog, ''),
+            ('カード・支払い', (
+                ('利用明細の取り込み・照合…', ReconcileDialog, ''),
                 ('カード請求の確認…', BillingDialog, ''),
-                ('図表…', ChartDialog, ''),
+                ('支払い予定カレンダー…', PaymentCalendarDialog, ''),
+            )),
+            ('集計・分析', (
+                ('予算・残額…', BudgetDialog, ''),
+                ('支出分析…', SpendingAnalysisDialog, ''),
+                ('月間推移グラフ…', open_chart, ''),
+                ('月締め・解除…', ClosingDialog, ''),
+            )),
+            ('設定', (
+                ('支払先の管理…', PartnerListDialog, ''),
+                ('支払方法・締め日の管理…', lambda p, app: PaymentMethodsDialog(p, app.data_manager), ''),
+                ('表示設定をリセット', lambda p, app: app.reset_window_size(), ''),
             )),
         )
         for label, entries in sections:
@@ -547,8 +605,8 @@ class MainWindow:
         search_container = tk.Frame(parent, bg=self.colors['bg_secondary'])
         search_container.pack(side=tk.LEFT, padx=(0, 0))
 
-        ttk.Button(search_container, text="🔍 検索 (Ctrl+F)", width=15, style='Accent.TButton',
-                   command=lambda: SearchDialog(self.root, self)).pack()
+        ttk.Button(search_container, text="🔍 明細検索", width=13, style='Accent.TButton',
+                   command=self._open_monthly_data).pack()
 
     def _create_chart_button(self, parent):
         """図表ボタンを作成"""
@@ -556,7 +614,7 @@ class MainWindow:
         chart_container.pack(side=tk.LEFT, padx=(10, 0))
 
         ttk.Button(chart_container, text="📊 図表", width=10, style='Accent.TButton',
-                   command=lambda: ChartDialog(self.root, self)).pack()
+                   command=lambda: open_chart(self.root, self)).pack()
 
     def _create_csv_button(self, parent):
         """CSVインポート・エクスポートボタンを作成する。"""
@@ -564,17 +622,6 @@ class MainWindow:
         csv_container.pack(side=tk.LEFT, padx=(10, 0))
         ttk.Button(csv_container, text="CSV", width=7, style='Accent.TButton',
                    command=lambda: CsvDialog(self.root, self)).pack()
-
-    def _create_current_month_button(self, parent):
-        """現在月表示ボタンを作成"""
-        month_info = tk.Frame(parent, bg=self.colors['bg_secondary'])
-        month_info.pack(side=tk.LEFT, padx=(10, 0))
-
-        self.current_month_button = ttk.Button(month_info,
-                                               text="📋 明細一覧",
-                                               style='Month.TButton',
-                                               command=self._open_monthly_data)
-        self.current_month_button.pack()
 
     def _create_treeview(self, parent):
         """メインのTreeviewウィジェットを作成する"""
@@ -630,6 +677,8 @@ class MainWindow:
             self.tree.column(col, anchor="center", width=width, minwidth=min_w, stretch=stretch_opt)
             self.default_column_widths[col] = width
 
+        restore_widths(self.tree, self.root.dialog_views.get('main'))
+
         # スクロールバー(縦)
         v_scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         v_scrollbar.grid(row=0, column=1, sticky="ns")
@@ -644,7 +693,6 @@ class MainWindow:
         self._configure_treeview_style()
 
         # 行のタグ設定
-        self.tree.tag_configure('pending', foreground='red')
         self.tree.tag_configure(TreeviewConfig.TAG_TOTAL,
                                 background=TreeviewConfig.BG_TOTAL,
                                 font=FontConfig.HEADING)
@@ -727,38 +775,13 @@ class MainWindow:
         if not self.tree:
             return
 
-        items = self.tree.get_children()
-        if not items:
-            return
-
-        target_item = None
-
         if day == 0:
             self._flash_income()
-            return
-        else:
-            for item in items[:-1]:
-                values = self.tree.item(item, 'values')
-                if values and str(values[0]).strip().split('(')[0].strip() == str(day):
-                    target_item = item
-                    break
-
-        if target_item:
-            # 呼び出し元ダイアログを閉じた直後のクリックで選択が上書きされないようにする
+        elif 1 <= day <= len(self._day_rows()):
+            # 行IDは日付。表示文字列を読み取らずに直接選択できる。
             self._suppress_click = True
-
-            self.tree.selection_set(target_item)
-            self.tree.see(target_item)
-            self.tree.focus(target_item)
-
-            col_id = f"#{col_index + 1}"
-            self.selected_column_id = col_id
-            self.selection_start_row = target_item
-            self.selection_start_col = col_id
-            self.ctrl_selected_cells = [(target_item, col_id)]
+            self._set_single_cell(str(day), f"#{col_index + 1}")
             self._see_column(col_index)
-            self._refresh_cell_cursor()
-
             self.root.after(100, self._release_click)
 
     def _release_click(self):
@@ -794,105 +817,71 @@ class MainWindow:
         if not self.tree:
             return
 
-        # 同じ月の再描画（明細編集後など）では選択セルを保つ
-        kept = self._capture_selection() if self._shown_period == (self.current_year, self.current_month) else None
-        self._shown_period = (self.current_year, self.current_month)
+        period = self.current_year, month
+        self.tooltip._hide_tooltip()
+        if self._shown_period != period:
+            self.tree.delete(*self.tree.get_children())
+            self._shown_period = period
+            self._display_rows = {}
+            self.ctrl_selected_cells.clear()
+            self.selection_start_row = self.selection_start_col = self.selected_column_id = None
 
-        # 既存の表示をクリア
-        self.ctrl_selected_cells.clear()
-        self.selection_start_row = None
-        self.selection_start_col = None
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-
-        all_columns = self.get_all_columns()
-        days = self.get_days_in_month()
-        daily = self.data_manager.daily_spending(self.current_year, self.current_month)
-
-        # 各日のデータを表示
-        for day in range(1, days + 1):
-            row_values = self._calculate_day_totals(day, daily)
-            formatted_values = self._format_row_values(row_values)
-            formatted_values.append("")  # +ボタン列
-
-            # 土日・奇数偶数行で背景色を変える
+        columns = len(self.get_all_columns())
+        summary = self.month_summary = summarize_month(self.data_manager, self.current_year, self.current_month)
+        for day in range(1, self.get_days_in_month() + 1):
             weekday = datetime.date(self.current_year, self.current_month, day).weekday()
-            if weekday == 5:  # 5=土
+            values = [f" {day}({'月火水木金土日'[weekday]}) "]
+            for column in range(1, columns):
+                cell = day, column
+                if cell not in summary.daily:
+                    values.append('  ')
+                elif not summary.confirmed_counts[cell]:
+                    values.append(' 未確定 ')
+                else:
+                    marker = ' ●' if cell in summary.pending_cells else ''
+                    values.append(f' {summary.daily[cell]:,}{marker} ')
+            if weekday == 5:
                 tag = TreeviewConfig.TAG_SAT
-            elif weekday == 6:  # 6=日
+            elif weekday == 6:
                 tag = TreeviewConfig.TAG_SUN
             else:
                 tag = TreeviewConfig.TAG_ODD if day % 2 == 1 else TreeviewConfig.TAG_NORMAL
+            self._display_row(str(day), [*values, ''], tag)
 
-            pending = any(is_pending(row) for col in range(1, len(all_columns))
-                          for row in self.data_manager.get_transaction_data(
-                              f'{self.current_year}-{self.current_month}-{day}-{col}'))
-            self.tree.insert("", "end", values=formatted_values, tags=('pending', tag) if pending else (tag,))
-
-        # 合計行
-        total_row = [" 合計 "] + ["  "] * (len(all_columns) - 1) + [""]
-        self.tree.insert("", "end", values=total_row, tags=(TreeviewConfig.TAG_TOTAL,))
-
-        # 合計行と集計バーの値を更新
-        self._update_totals()
-        if kept:
-            self._restore_selection(kept)
+        totals = [summary.categories[column] for column in range(1, columns)]
+        row = [' 合計 ', *(f' {amount:,} ' if amount else '  ' for amount in totals), '']
+        self._display_row('total', row, TreeviewConfig.TAG_TOTAL)
+        self._update_totals(sum(totals))
         self._refresh_cell_cursor()
 
-    def _calculate_day_totals(self, day, daily):
-        """特定の日の各項目の合計金額を計算する"""
-        all_columns = self.get_all_columns()
-        totals = [""] * len(all_columns)
-
-        weekdays = ["月", "火", "水", "木", "金", "土", "日"]
-        wd = datetime.date(self.current_year, self.current_month, day).weekday()
-        totals[0] = f"{day}({weekdays[wd]})"  # 日付列
-
-        # 各項目の合計を計算
-        for col_index in range(1, len(all_columns)):
-            total = daily.get((day, col_index), 0)
-            if total != 0:
-                totals[col_index] = str(total)
-            elif any(is_pending(row) for row in self.data_manager.get_transaction_data(
-                    f"{self.current_year}-{self.current_month}-{day}-{col_index}")):
-                totals[col_index] = '未確定'
-
-        return totals
-
-    def _format_row_values(self, values):
-        """行データを表示用にフォーマットする"""
-        formatted = []
-        for i, val in enumerate(values):
-            if i == 0:  # 日付列
-                formatted.append(f" {val} ")
-            else:
-                formatted.append(f" {val} " if val else "  ")
-        return formatted
-
-    def _update_totals(self):
-        """合計行と集計バー（収入・支出・収支）をデータから更新する"""
-        items = self.tree.get_children()
-        if not items:
+    def _display_row(self, iid, values, tag):
+        """同月の再表示では変更行だけを更新し、選択範囲・スクロール位置は維持する。"""
+        previous = self._display_rows.get(iid)
+        if previous == values:
             return
-        total_row_id = items[-1]
-        cols = len(self.get_all_columns())
-        spending = self.data_manager.monthly_spending(self.current_year, self.current_month)
+        if previous is None:
+            self.tree.insert('', 'end', iid=iid, values=values, tags=(tag,))
+        else:
+            self.tree.item(iid, values=values)
+        self._display_rows[iid] = values
+
+    def _update_totals(self, expense):
+        """表示中の表と同じ集計結果で集計バーを更新する。"""
         income = self.data_manager.monthly_income(self.current_year, self.current_month)
-
-        total_vals = list(self.tree.item(total_row_id, 'values'))
-        total_vals += [""] * (cols + 1 - len(total_vals))
-        for i in range(1, cols):
-            value = spending.get(i, 0)
-            total_vals[i] = f" {value} " if value != 0 else "  "
-        self.tree.item(total_row_id, values=total_vals)
-
-        expense = sum(spending.get(i, 0) for i in range(1, cols))
         balance = income - expense
         self.summary_values['income'].configure(text=f"¥{income:,}")
         self.summary_values['expense'].configure(text=f"¥{expense:,}")
         self.summary_values['balance'].configure(
             text=f"{'+' if balance > 0 else ''}¥{balance:,}".replace('¥-', '-¥'),
             fg=self.colors['accent_green'] if balance >= 0 else self.colors['accent_red'])
+        forecast = monthly_forecast(self.data_manager, self.current_year, self.current_month,
+                                    summary=self.month_summary, confirmed=expense, income=income)
+        closed = self.data_manager.is_closed(self.current_year, self.current_month)
+        self.period_status.configure(text='締め済み' if closed else '未締め')
+        self.pending_total.configure(text=f'● 未確定 {forecast.pending_count}件  ¥{forecast.pending:,}',
+                                     fg=self.colors['accent_red' if forecast.pending_count else 'text_secondary'])
+        self.projection.configure(text=f'定期予定 ¥{forecast.upcoming:,}　｜　登録分の見込み　支出 ¥{forecast.projected_expense:,}'
+                                       f'　収支 ¥{forecast.projected_balance:,}')
 
     # ---------- セル選択とキーボード操作 ----------
     def _day_rows(self):
@@ -965,14 +954,15 @@ class MainWindow:
             cursor.schedule()
 
     def _ctrl_mode(self, selected_items):
-        return (len(self.ctrl_selected_cells) > 1
-                and all(row_id in selected_items for row_id, _ in self.ctrl_selected_cells))
+        return bool(self.ctrl_selected_cells) and {row for row, _ in self.ctrl_selected_cells} == set(selected_items)
 
     def _selection_rects(self):
         """選択セルを囲む枠。Ctrl選択はセルごと、それ以外は範囲全体を1つの枠にする。"""
         if self.tree is None:
             return []
-        boxes = [box for row_id, col_id, _, _ in self._get_selected_cells()
+        cells = self._get_selected_cells()
+        self._update_selection_stats(cells)
+        boxes = [box for row_id, col_id, _, _ in cells
                  if (box := self.tree.bbox(row_id, col_id))]
         if not boxes:
             return []
@@ -982,31 +972,21 @@ class MainWindow:
         return [(min(r[0] for r in rects), min(r[1] for r in rects),
                  max(r[2] for r in rects), max(r[3] for r in rects))]
 
-    def _capture_selection(self):
-        """再描画前の選択を（日, 列）で記録する。"""
-        if not self.tree or not self.tree.selection():
-            return None
-        day_of = lambda row_id: self._row_day(row_id) if row_id and self.tree.exists(row_id) else None
-        return {
-            'focus': day_of(self.tree.focus()),
-            'start': (day_of(self.selection_start_row), self.selection_start_col),
-            'column': self.selected_column_id,
-            'rows': [day_of(row_id) for row_id in self.tree.selection()],
-            'ctrl': [(day_of(row_id), col_id) for row_id, col_id in self.ctrl_selected_cells],
-        }
-
-    def _restore_selection(self, kept):
-        rows = self._day_rows()
-        row_of = lambda day: rows[day - 1] if day and 1 <= day <= len(rows) else None
-        selected = [row_of(day) for day in kept['rows'] if row_of(day)]
-        if not selected:
+    def _update_selection_stats(self, cells):
+        if len(cells) < 2:
+            self.selection_stats.pack_forget()
             return
-        self.tree.selection_set(selected)
-        if row_of(kept['focus']):
-            self.tree.focus(row_of(kept['focus']))
-        self.selected_column_id = kept['column']
-        self.selection_start_row, self.selection_start_col = row_of(kept['start'][0]), kept['start'][1]
-        self.ctrl_selected_cells = [(row_of(day), col_id) for day, col_id in kept['ctrl'] if row_of(day)]
+        summary = self.month_summary
+        selected = [(day, column) for _, _, day, column in cells if summary.confirmed_counts[day, column]]
+        values = [summary.daily[cell] for cell in selected]
+        count = sum(summary.confirmed_counts[cell] for cell in selected)
+        total = sum(values)
+        average = total / len(values) if values else 0
+        self.selection_stats.configure(text=f'選択 {len(cells)}セル　確定 {len(values)}セル・{count}件　合計 ¥{total:,}'
+                                            f'　1セル平均 ¥{average:,.0f}')
+        if not self.selection_stats.winfo_manager():
+            self.selection_stats.pack(fill='x', padx=15, pady=(0, 5))
+
 
     def _on_single_click(self, event):
         """シングルクリックイベントを処理する"""
@@ -1054,6 +1034,11 @@ class MainWindow:
             # （同じ行の別セルをCtrl+クリックした時に行が選択解除されるのを防ぐ）
             rows = list(dict.fromkeys(row for row, _ in self.ctrl_selected_cells))
             self.tree.selection_set(rows)
+            if self.ctrl_selected_cells:
+                row_id, self.selected_column_id = self.ctrl_selected_cells[-1]
+                self.selection_start_row, self.selection_start_col = self.ctrl_selected_cells[0]
+            else:
+                self.selection_start_row = self.selection_start_col = self.selected_column_id = None
             self.tree.focus(row_id)
             return 'break'
 
@@ -1119,6 +1104,11 @@ class MainWindow:
             return
 
         row_id = self.tree.identify_row(event.y)
+        if row_id == 'total':
+            column = self._column_index(col_id)
+            if column and 0 < column < len(self.get_all_columns()):
+                self._open_spending(column)
+            return 'break'
         self._open_transaction_dialog(row_id, col_id, wait=True)
 
     def _transaction_target(self, row_id, col_id):
@@ -1172,7 +1162,12 @@ class MainWindow:
 
                 # コンテキストメニュー作成
                 cell_menu = tk.Menu(self.root, tearoff=0)
-                cell_menu.add_command(label="元に戻す (Ctrl+Z)", command=self._undo)
+                for title, stack, shortcut, command in (
+                        ('元に戻す', self.undo_stack, 'Ctrl+Z', self._undo),
+                        ('やり直す', self.redo_stack, 'Ctrl+Y', self._redo)):
+                    target = self.history_text(stack[-1]) if stack else ''
+                    cell_menu.add_command(label=f'{title}　{target}', accelerator=shortcut, command=command,
+                                          state='normal' if stack else 'disabled')
                 cell_menu.add_separator()
                 cell_menu.add_command(label="切り取り (Ctrl+X)", command=self._cut_cells)
                 cell_menu.add_command(label="コピー (Ctrl+C)", command=self._copy_cells)
@@ -1230,52 +1225,14 @@ class MainWindow:
 
     def _add_column(self):
         """新しい列を追加する"""
-        dialog = BaseDialog(
-            self.root,
-            "列の追加",
-            DialogConfig.COLUMN_EDIT_WIDTH,
-            DialogConfig.COLUMN_EDIT_HEIGHT,
-        )
-        dialog.resizable(False, False)
-
-        tk.Label(dialog, text="新しい列名を入力してください:", font=('Arial', 11)).pack(pady=10)
-
-        entry = tk.Entry(dialog, font=('Arial', 11), width=25)
-        entry.pack(pady=5)
-        entry.focus_set()
-
-        button_frame = tk.Frame(dialog)
-        button_frame.pack(pady=10)
-
-        def on_ok():
-            column_name = entry.get().strip()
-            if column_name:
-                all_columns = self.get_all_columns()
-                if column_name not in all_columns:
-                    try:
-                        self.data_manager.add_custom_column(column_name)
-                    except OSError as error:
-                        messagebox.showerror('列の追加エラー', str(error), parent=dialog)
-                        return
-                    dialog.destroy()
-                    self._recreate_treeview()
-                    self._show_month(self.current_month)
-                else:
-                    messagebox.showwarning("警告", "その列名は既に存在します。", parent=dialog)
-            else:
-                messagebox.showwarning("警告", "列名を入力してください。", parent=dialog)
-
-        tk.Button(button_frame, text="OK", command=on_ok, width=8).pack(side=tk.LEFT, padx=5)
-        tk.Button(button_frame, text="キャンセル", command=dialog.destroy, width=8).pack(side=tk.LEFT, padx=5)
-
-        entry.bind('<Return>', lambda e: on_ok())
-        dialog.bind('<Escape>', lambda e: dialog.destroy())
-        dialog.show_ready(entry)
+        self._show_column_dialog()
 
     def _recreate_treeview(self):
         """Treeviewを再作成する"""
         if self.tree:
+            self.root.dialog_views['main'] = column_widths(self.tree)
             self.tree = None
+            self._shown_period = None
             self._create_treeview(self.tree_section)
 
     def _edit_column_name(self, col_index=None):
@@ -1290,51 +1247,52 @@ class MainWindow:
         if custom_index >= len(self.data_manager.custom_columns):
             return
 
-        old_name = self.data_manager.custom_columns[custom_index]
+        self._show_column_dialog(self.data_manager.custom_columns[custom_index])
 
-        # 編集ダイアログを表示
-        dialog = BaseDialog(
-            self.root,
-            "列名の編集",
-            DialogConfig.COLUMN_EDIT_WIDTH,
-            DialogConfig.COLUMN_EDIT_HEIGHT,
-        )
+    def _show_column_dialog(self, old_name=None):
+        """新規列の追加と既存列の名前変更に同じ入力欄を使う。"""
+        editing = old_name is not None
+        title = '列名の編集' if editing else '列の追加'
+        dialog = BaseDialog(self.root, title, DialogConfig.COLUMN_EDIT_WIDTH, DialogConfig.COLUMN_EDIT_HEIGHT)
         dialog.resizable(False, False)
-
-        tk.Label(dialog, text="新しい列名を入力してください:", font=('Arial', 11)).pack(pady=10)
-
-        entry = tk.Entry(dialog, font=('Arial', 11), width=25)
-        entry.pack(pady=5)
-        entry.insert(0, old_name)
-        entry.select_range(0, tk.END)
-        entry.focus_set()
-
-        button_frame = tk.Frame(dialog)
-        button_frame.pack(pady=10)
+        body = ttk.Frame(dialog, style='Form.TFrame', padding=16)
+        body.pack(fill='both', expand=True)
+        ttk.Label(body, text='新しい列名', style='Form.TLabel').pack(anchor='w')
+        entry = ttk.Entry(body, font=('Yu Gothic UI', 11), width=28)
+        entry.pack(fill='x', pady=(6, 16))
+        if editing:
+            entry.insert(0, old_name)
+            entry.select_range(0, tk.END)
 
         def on_ok():
             new_name = entry.get().strip()
-            if new_name and new_name != old_name:
-                all_columns = self.get_all_columns()
-                if new_name not in all_columns:
-                    try:
-                        self.data_manager.edit_custom_column(old_name, new_name)
-                    except OSError as error:
-                        messagebox.showerror('列名の保存エラー', str(error), parent=dialog)
-                        return
-                    dialog.destroy()
-                    self._recreate_treeview()
-                    self._show_month(self.current_month)
-                else:
-                    messagebox.showwarning("警告", "その列名は既に存在します。", parent=dialog)
-            else:
+            if editing and (not new_name or new_name == old_name):
                 dialog.destroy()
+                return
+            if not new_name:
+                messagebox.showwarning('警告', '列名を入力してください。', parent=dialog)
+                return
+            if new_name in self.get_all_columns() or new_name in ('+', '収入', 'すべて', '支出のみ'):
+                messagebox.showwarning('警告', 'その列名は既に存在します。', parent=dialog)
+                return
+            try:
+                if editing:
+                    self.data_manager.edit_custom_column(old_name, new_name)
+                else:
+                    self.data_manager.add_custom_column(new_name)
+            except OSError as error:
+                messagebox.showerror('列名の保存エラー' if editing else '列の追加エラー', str(error), parent=dialog)
+                return
+            dialog.destroy()
+            self._recreate_treeview()
+            self._show_month(self.current_month)
 
-        tk.Button(button_frame, text="OK", command=on_ok, width=8).pack(side=tk.LEFT, padx=5)
-        tk.Button(button_frame, text="キャンセル", command=dialog.destroy, width=8).pack(side=tk.LEFT, padx=5)
-
+        buttons = ttk.Frame(body, style='Form.TFrame')
+        buttons.pack(side='bottom', anchor='e')
+        ttk.Button(buttons, text='保存' if editing else '追加', style='Primary.Form.TButton',
+                   command=on_ok).pack(side='left', padx=(0, 8))
+        ttk.Button(buttons, text='キャンセル', style='Secondary.Form.TButton', command=dialog.destroy).pack(side='left')
         entry.bind('<Return>', lambda e: on_ok())
-        dialog.bind('<Escape>', lambda e: dialog.destroy())
         dialog.show_ready(entry)
 
     def _delete_column(self):
@@ -1358,6 +1316,7 @@ class MainWindow:
                 return
             # 列番号を保持したUndoやセル選択は削除後には安全に適用できない。
             self.undo_stack.clear()
+            self.redo_stack.clear()
             self.ctrl_selected_cells.clear()
             self.selection_start_row = self.selection_start_col = None
             self.selected_column_id = None
@@ -1372,7 +1331,6 @@ class MainWindow:
         selected_items = self.tree.selection()
         if not selected_items:
             return []
-        day_rows = set(self._day_rows())
         column_count = len(self.get_all_columns())
 
         if self._ctrl_mode(selected_items):
@@ -1396,8 +1354,6 @@ class MainWindow:
 
         cells = []
         for row_id, col_id in candidates:
-            if row_id not in day_rows:
-                continue  # 合計行
             column = self._column_index(col_id)
             if column is None or not 0 < column < column_count:
                 continue
@@ -1414,11 +1370,9 @@ class MainWindow:
         except (TypeError, ValueError, IndexError):
             return None
 
-    def _row_day(self, row_id):
-        """日付行から日を取得する。合計などの日付行以外はNoneを返す。"""
-        values = self.tree.item(row_id, 'values')
-        match = re.search(r'\d+', str(values[0])) if values else None
-        return int(match.group()) if match else None
+    @staticmethod
+    def _row_day(row_id):
+        return int(row_id) if row_id and row_id.isdecimal() else None
 
     def _copy_cells(self, event=None):
         """
@@ -1446,12 +1400,19 @@ class MainWindow:
         if copy_data:
             json_str = json.dumps(copy_data, ensure_ascii=False)
             self.root.clipboard_append(json_str)
-            self.root.update()
 
     def _cut_cells(self, event=None):
         """選択セルをコピーし、保存できた場合だけ切り取り履歴を追加する。"""
         cells = self._get_selected_cells()
         if cells:
+            try:
+                self.data_manager.ensure_writable([(self.current_year, self.current_month)])
+                for _, _, day, column in cells:
+                    key = f'{self.current_year}-{self.current_month}-{day}-{column}'
+                    copied_rows(self.data_manager.get_transaction_data(key))
+            except (ValueError, OSError) as error:
+                messagebox.showwarning('切り取りエラー', str(error), parent=self.root)
+                return
             self._copy_cells()
             self._clear_cells(cells, 'cut', '切り取りエラー')
 
@@ -1460,6 +1421,14 @@ class MainWindow:
             f"{self.current_year}-{self.current_month}-{day}-{column}": []
             for _, _, day, column in cells
         }
+        changes = {key: [] for key in changes if self.data_manager.get_transaction_data(key)}
+        if action == 'delete' and changes:
+            rows = [row for key in changes for row in self.data_manager.get_transaction_data(key)]
+            if len(rows) > 1 and not messagebox.askyesno(
+                    '明細を削除', f'{self.current_year}年{self.current_month}月の{len(changes)}セル・'
+                    f'{len(rows)}件を削除しますか？\n確定支出 {sum(map(cash_amount, rows)):,}円　'
+                    f'未確定 {sum(map(is_pending, rows))}件', default='no', parent=self.root):
+                return
         self._apply_cell_changes(changes, action, error_title)
 
     def _apply_cell_changes(self, changes, action, error_title):
@@ -1476,9 +1445,55 @@ class MainWindow:
         return True
 
     def _replace_cell_transactions(self, day, column, rows):
-        """1セルの明細を置換する。"""
+        """1セルの明細を貼り付ける。"""
         key = f"{self.current_year}-{self.current_month}-{day}-{column}"
-        return self._apply_cell_changes({key: rows}, 'paste', '貼り付けエラー')
+        return self._paste_changes({key: rows})
+
+    def _paste_changes(self, changes):
+        if not changes:
+            return False
+        try:
+            self.data_manager.ensure_writable([(self.current_year, self.current_month)])
+        except OSError as error:
+            messagebox.showwarning('貼り付けエラー', str(error), parent=self.root)
+            return False
+        existing = {key: self.data_manager.get_transaction_data(key) for key in changes}
+        conflicts = sum(bool(rows) for rows in existing.values())
+        mode = 'replace'
+        if conflicts:
+            prompt = BaseDialog(self.root, '貼り付け方法', 440, 145)
+            prompt.resizable(False, False)
+            prompt.result = None
+            body = ttk.Frame(prompt, style='Form.TFrame', padding=16)
+            body.pack(fill='both', expand=True)
+            ttk.Label(body, text=f'貼り付け先の{conflicts}セルに明細があります。',
+                      style='Form.TLabel', font=('Yu Gothic UI', 11, 'bold')).pack(anchor='w')
+            ttk.Label(body, text='上書きすると、そのセルの既存明細はすべて置き換わります。',
+                      style='Form.TLabel', wraplength=420).pack(anchor='w', pady=(6, 16))
+            buttons = ttk.Frame(body, style='Form.TFrame')
+            buttons.pack(side='bottom', anchor='e')
+
+            def choose(value):
+                prompt.result = value
+                prompt.destroy()
+
+            ttk.Button(buttons, text='追加', style='Primary.Form.TButton',
+                       command=lambda: choose('append')).pack(side='left')
+            ttk.Button(buttons, text='上書き', style='Danger.Form.TButton',
+                       command=lambda: choose('replace')).pack(side='left', padx=8)
+            ttk.Button(buttons, text='キャンセル', style='Secondary.Form.TButton',
+                       command=prompt.destroy).pack(side='left')
+            prompt.bind('<Control-Return>', lambda e: choose('append'))
+            prompt.show_ready()
+            self.root.wait_window(prompt)
+            mode = prompt.result
+            if not mode:
+                return False
+        ids = {}
+        changes = {key: (existing[key] if mode == 'append' else []) + copied_rows(rows, ids)
+                   for key, rows in changes.items()}
+        return self._apply_cell_changes({key: rows for key, rows in changes.items() if rows != existing[key]},
+                                        'paste', '貼り付けエラー')
 
     def _paste_cell_block(self, base_day, base_column, cells):
         """コピー元の相対位置を保って複数セルを貼り付ける。"""
@@ -1494,14 +1509,16 @@ class MainWindow:
             column = base_column + cell['col_idx'] - first_column
             # 収入（日=0）は詳細画面の行コピーで扱う
             if not 1 <= day <= days_in_month or not 0 < column < column_count:
-                continue
+                messagebox.showwarning('貼り付け中止', '貼り付け範囲が表からはみ出します。開始セルを変更してください。'
+                                       '\n直前の切り取りは Ctrl+Z で取り消せます。', parent=self.root)
+                return
             key = f"{self.current_year}-{self.current_month}-{day}-{column}"
             changes[key] = cell['data']
-        self._apply_cell_changes(changes, 'paste', '貼り付けエラー')
+        self._paste_changes(changes)
 
     def _paste_cells(self, event=None):
         """
-        クリップボードの内容をセルに貼り付け（確認なし）
+        クリップボードの内容をセルに貼り付け
         相対位置を保持したまま貼り付け
 
         貼り付け先：選択されたセルのうち、最も左上（行最小、列最小）のセルを基準とする
@@ -1541,6 +1558,16 @@ class MainWindow:
         if cells:
             self._clear_cells(cells, 'delete', '削除エラー')
 
+    def history_text(self, entry):
+        cells = entry['cells']
+        if not cells:
+            return ''
+        key = cells[0][0]
+        year, month, day, _ = self.data_manager._parse_key(key)
+        date = f'{year}/{month:02}' + (f'/{day:02}' if day else '')
+        category = self.data_manager.category_of_key(key) or ''
+        return f'{date} {category}' + (f' ほか{len(cells) - 1}セル' if len(cells) > 1 else '')
+
     def _save_undo_state(self, action_type, cells_data):
         """
         操作前の状態をundo stackに保存
@@ -1559,6 +1586,7 @@ class MainWindow:
             'month': self.current_month
         }
 
+        self.redo_stack = []
         self.undo_stack.append(undo_entry)
 
         # 最大保持数を超えたら古いものから削除
@@ -1566,28 +1594,36 @@ class MainWindow:
             self.undo_stack.pop(0)
 
     def _undo(self, event=None):
-        """保存に成功した場合だけ、最後の操作をUndo履歴から取り除く。"""
-        if not self.undo_stack:
+        return MainWindow._replay(self, redo=False)
+
+    def _redo(self, event=None):
+        return MainWindow._replay(self, redo=True)
+
+    def _replay(self, redo):
+        source, target = (self.redo_stack, self.undo_stack) if redo else (self.undo_stack, self.redo_stack)
+        if not source:
             return
-        entry = self.undo_stack[-1]
-        changed = [key for key, rows in entry['after'].items()
-                   if self.data_manager.get_transaction_data(key) != rows]
-        if changed:
-            # 自動登録・詳細編集などで後から変わったセルを、古い内容で上書きしない。
-            self.undo_stack.pop()
-            messagebox.showwarning(
-                '元に戻せません',
-                'この操作の後に同じセルが変更されているため、元に戻すと後の変更が失われます。\n'
-                'この操作は元に戻しません。必要なら「バックアップから復元」を使ってください。',
-                parent=self.root)
+        entry = source[-1]
+        if isinstance(self, MainWindow) and self.root.grab_current() is None:
+            periods = {self.data_manager._parse_key(key)[:2] for key, _ in entry['cells']}
+            if periods - {(self.current_year, self.current_month)}:
+                if not messagebox.askyesno('別の月の操作', f'{self.history_text(entry)}\n表示月以外の明細も変更しますか？',
+                                           parent=self.root, default='no'):
+                    return
+        before = {key: rows or [] for key, rows in entry['cells']}
+        expected, changes = (before, entry['after']) if redo else (entry['after'], before)
+        title = 'やり直し' if redo else '元に戻す'
+        if any(self.data_manager.get_transaction_data(key) != rows for key, rows in expected.items()):
+            source.pop()
+            messagebox.showwarning(title, '同じセルに別の変更があります。後の変更を保護するため中止しました。',
+                                   parent=self.root)
             return
-        changes = {key: rows or [] for key, rows in entry['cells']}
         try:
             self.data_manager.apply_transaction_changes(changes)
         except OSError as error:
-            messagebox.showerror('元に戻すエラー', str(error), parent=self.root)
+            messagebox.showerror(title, str(error), parent=self.root)
             return
-        self.undo_stack.pop()
+        target.append(source.pop())
         self.current_year = entry['year']
         self.current_month = entry['month']
         self._update_month_buttons()

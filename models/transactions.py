@@ -10,6 +10,12 @@ from config import parse_amount, parse_integer
 PENDING = "未確定"
 FIELD_COUNT = 8
 RECEIVED_DAY = 7
+RECEIPT_PREFIX = 'receipt:'
+
+
+def is_recurring(row):
+    """自動登録IDは分割レシートのグループIDにも使う。"""
+    return len(row) > 6 and bool(row[6]) and not str(row[6]).startswith(RECEIPT_PREFIX)
 
 
 def normalize(row):
@@ -23,12 +29,16 @@ def is_pending(row):
     return len(row) > 5 and row[5] == PENDING
 
 
-def cash_amount(row):
-    """確定済みの現金支出 = ポイント利用前の金額 − 利用ポイント。"""
-    if is_pending(row):
+def cash_amount(row, *, include_pending=False):
+    """ポイント控除後の支払額。請求・照合では未確定分も含める。"""
+    if not include_pending and is_pending(row):
         return 0
-    points = parse_amount(row[3]) if len(row) > 3 else 0
-    return parse_amount(row[1]) - points
+    try:
+        amount, points, _ = _validated_fields(row)
+    except ValueError:
+        # 読み込み時に警告した行は、修正されるまで行全体を集計対象外にする。
+        return 0
+    return amount - points
 
 
 def describe(row):
@@ -37,34 +47,47 @@ def describe(row):
     if values[3] and parse_amount(values[3]):
         details.append(f"ポイント利用前: {values[1]}円")
         details.append(f"ポイント利用: {values[3]} pt")
-        details.append(f"お金での支払額: {parse_amount(values[1]) - parse_amount(values[3])}円")
+        details.append(f"実支払額: {cash_amount(values, include_pending=True)}円")
     if values[4]:
         details.append(f"支払方法: {values[4]}")
     if is_pending(values):
-        details.append(f"未確定 {values[1]}円（支出合計対象外）")
+        details.append(f"未確定 {cash_amount(values, include_pending=True)}円（合計対象外）")
     return " / ".join(part for part in details if part)
 
 
-def validate(row):
+def _validated_fields(row):
+    """入力時と集計時で同じ検証を行い、金額・ポイント・受取日を返す。"""
     if not isinstance(row, (list, tuple)) or len(row) < 2:
         raise ValueError("明細には支払先と金額の項目が必要です。")
-    values = normalize(row)
-    for index, label in ((1, "金額"), (3, "ポイント")):
-        try:
-            number = parse_integer(values[index])
-        except ValueError:
-            raise ValueError(f"{label}は整数で入力してください。")
-        if index == 3 and number < 0:
-            raise ValueError("ポイントは0以上で入力してください。")
-        values[index] = str(number)
-    if int(values[3]) > max(0, int(values[1])):
+    try:
+        amount = parse_integer(row[1])
+    except ValueError:
+        raise ValueError("金額は整数で入力してください。") from None
+    try:
+        points = parse_integer(row[3]) if len(row) > 3 else 0
+    except ValueError:
+        raise ValueError("ポイントは整数で入力してください。") from None
+    if points < 0:
+        raise ValueError("ポイントは0以上で入力してください。")
+    if points > max(0, amount):
         raise ValueError("利用ポイントはポイント利用前の金額以下で入力してください。")
-    if values[5] not in ("", PENDING):
+    if len(row) > 5 and row[5] not in ("", None, PENDING):
         raise ValueError("明細の状態は空欄または未確定で指定してください。")
-    day = unicodedata.normalize('NFKC', values[RECEIVED_DAY]).strip().removesuffix('日').strip()
+    day = row[RECEIVED_DAY] if len(row) > RECEIVED_DAY else None
+    if day is None or day == '':
+        return amount, points, ''
+    day = unicodedata.normalize('NFKC', str(day)).strip().removesuffix('日').strip()
     if day:
         if not day.isdigit() or not 1 <= int(day) <= 31:
             raise ValueError("受取日は1〜31の日にちで入力してください。")
         day = str(int(day))
+    return amount, points, day
+
+
+def validate(row):
+    amount, points, day = _validated_fields(row)
+    values = normalize(row)
+    values[1] = str(amount)
+    values[3] = str(points)
     values[RECEIVED_DAY] = day
     return values

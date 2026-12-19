@@ -2,7 +2,8 @@ build/
 dist/
 __pycache__/
 *.spec
-tests/
+tests/*
+!tests/test_*.py
 .claude/
 
 # データフォルダ（サンプルは除外しない）

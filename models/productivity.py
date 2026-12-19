@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from config import DefaultColumns, parse_amount
+from config import DefaultColumns
 from models.transactions import normalize, cash_amount, is_pending
 
 
@@ -23,7 +23,8 @@ RESTORE_HEADER = {
 
 class ProductivityMixin:
     MAX_RESTORE_POINTS = 50
-    REQUIRED_SETTINGS = ('custom_columns', 'transaction_partners', 'subscriptions',
+    # 支払先の履歴（旧 transaction_partners）は明細から作るので設定に含めない
+    REQUIRED_SETTINGS = ('custom_columns', 'subscriptions',
                        'payment_methods', 'subscription_runs', 'budgets')
 
     @property
@@ -113,10 +114,10 @@ class ProductivityMixin:
                 continue
         return sorted(result, key=lambda point: point[1], reverse=True)
 
-    def restore_snapshot(self, path):
+    def restore_snapshot(self, path, *, include_closed=False):
         with open(path, encoding='utf-8') as stream:
             state = json.load(stream)
-        if state.get('version') != 1 or not isinstance(state.get('data'), dict):
+        if not isinstance(state, dict) or state.get('version') != 1 or not isinstance(state.get('data'), dict):
             raise ValueError('復元データの形式が不正です。')
         for key, rows in state['data'].items():
             if not self._parse_key(key):
@@ -127,12 +128,19 @@ class ProductivityMixin:
         settings = state.get('settings')
         if not isinstance(settings, dict) or any(name not in settings for name in self.REQUIRED_SETTINGS):
             raise ValueError('復元データの設定が不足しています。')
+        for name in self.SETTINGS_FIELDS:
+            expected = list if name == 'subscription_runs' else type(getattr(self, name))
+            if name in settings and not isinstance(settings[name], expected):
+                raise ValueError(f'復元データの設定形式が不正です（{name}）。')
         months = {parsed[:2] for key in set(self.data) | set(state['data'])
                   if (parsed := self._parse_key(key))}
+        if self.closed_months and not include_closed:
+            raise OSError('締め済みの月があります。全体を復元する前に月締めを解除してください。')
         # 読めない月でも、元ファイルを .corrupt_* に退避済みなら復元で上書きしてよい。
-        self.ensure_writable({m for m in months if m not in self.corrupt_backups})
+        self.ensure_writable({m for m in months if m not in self.corrupt_backups}, include_closed=include_closed)
         self.snapshot('復元操作の直前')
-        previous_data = copy.deepcopy(self.data)
+        # 復元時は明細辞書を丸ごと差し替えるため、元の辞書はそのまま保持できる。
+        previous_data = self.data
         previous_settings = {name: copy.deepcopy(getattr(self, name)) for name in self.SETTINGS_FIELDS}
         released = {m: self.unreadable_months.pop(m) for m in months if m in self.unreadable_months}
         try:
@@ -141,17 +149,25 @@ class ProductivityMixin:
                 # 旧形式の復元ポイントに無い設定（支払先リストなど）は空にする
                 value = settings.get(name, type(previous_settings[name])())
                 setattr(self, name, set(value) if isinstance(previous_settings[name], set) else value)
-            for year, month in months:
-                self._save_complete_month(year, month)
+            # 復元される締め状態は、月ファイルを書き終えてから適用する。
+            restored_locks = self.closed_months
+            self.closed_months = {}
+            self._save_complete_months(months)
+            self.closed_months = restored_locks
             self.save_settings()
+            self.corrupt_backups.difference_update(released)
+            self.last_subscription_check = None
         except Exception as error:
             self.data = previous_data
             for name, value in previous_settings.items():
                 setattr(self, name, value)
             self.unreadable_months.update(released)
             try:
-                for year, month in months - set(self.unreadable_months):
-                    self._save_complete_month(year, month)
+                locks, self.closed_months = self.closed_months, {}
+                try:
+                    self._save_complete_months(months - set(self.unreadable_months))
+                finally:
+                    self.closed_months = locks
                 self.save_settings()
             except Exception as restore_error:
                 raise OSError('復元に失敗し、元の状態の書き戻しにも失敗しました。\n'
@@ -159,52 +175,34 @@ class ProductivityMixin:
                               f'{error}\n{restore_error}') from error
             raise
 
-    def edit_entries(self, references, action):
-        """一覧の参照は(key, index, 元の行)。古い画面からの更新を拒否する。"""
-        if action not in ('confirm', 'delete'):
-            raise ValueError('操作が不正です。')
-        references = list(references)
-        if not references:
-            return
-        seen = set()
-        for key, index, row in references:
-            if (type(index) is not int or index < 0
-                    or index >= len(self.data.get(key, []))
-                    or self.data[key][index] != row or (key, index) in seen):
-                raise ValueError('明細が更新されています。一覧を再表示してください。')
-            seen.add((key, index))
-        previous = copy.deepcopy(self.data)
-        self.snapshot('明細の' + ('一括確定' if action == 'confirm' else '削除') + '直前')
-        try:
-            for key, index, row in sorted(references, key=lambda value: (value[0], -value[1])):
-                if action == 'confirm':
-                    value = normalize(row)
-                    value[5] = ''
-                    self.data[key][index] = value
-                elif action == 'delete':
-                    del self.data[key][index]
-                else:
-                    raise ValueError('操作が不正です。')
-            self.save_transactions({key for key, _, _ in references}, create_snapshot=False)
-        except Exception:
-            self.data = previous
-            try:
-                self.save_transactions({key for key, _, _ in references}, create_snapshot=False)
-            except OSError:
-                pass  # 元の例外を優先して通知する。直前の復元ポイントは保存済み。
-            raise
+    def edit_entries(self, references, action, **updates):
+        """一括変更を1回で保存し、Undo用の元データと変更後の選択位置を返す。"""
+        from models.ledger import plan_edits
+        changes, selected = plan_edits(self, references, action, **updates)
+        if not changes:
+            return [], selected
+        labels = {'confirm': '一括確定', 'delete': '削除', 'edit': '一括変更'}
+        previous = self.apply_transaction_changes(
+            changes, snapshot_label=f'明細の{labels[action]}直前')
+        return previous, selected
 
     def partner_suggestion(self, partner):
-        choices = []
-        for key, rows in self.data.items():
-            parsed = self._parse_key(key)
-            if not parsed or parsed[2] == 0:
+        return self.partner_suggestions([partner]).get(partner)
+
+    def partner_suggestions(self, partners):
+        """支払先ごとの最頻 (分類, 支払方法) を1回の走査で求める。"""
+        counts = {partner: Counter() for partner in partners}
+        if not counts:
+            return {}
+        for _, _, day, column, rows in self.iter_cells():
+            if not day:
                 continue
             for row in rows:
-                value = normalize(row)
-                if value[0] == partner and not is_pending(value):
-                    choices.append((parsed[3], value[4]))
-        return Counter(choices).most_common(1)[0][0] if choices else None
+                partner = row[0] if row else ''
+                if partner in counts and not is_pending(row):
+                    counts[partner][column, row[4] if len(row) > 4 else ''] += 1
+        return {partner: max(choices, key=choices.get)
+                for partner, choices in counts.items() if choices}
 
     def iter_cells(self, year=None, month=None):
         """(年, 月, 日, 列, 明細リスト) を列挙する。不正なキーは飛ばす。"""
@@ -231,60 +229,59 @@ class ProductivityMixin:
     def monthly_spending(self, year, month):
         """{列: 確定済み支払額}。"""
         totals = Counter()
-        for (_, column), amount in self.daily_spending(year, month).items():
-            totals[column] += amount
+        for _, _, day, column, rows in self.iter_cells(year, month):
+            if day > 0:
+                totals[column] += sum(map(cash_amount, rows))
         return totals
 
     def monthly_income(self, year, month):
         return self.cell_total(f'{year}-{month}-0-{DefaultColumns.INCOME_COLUMN_INDEX}')
 
-    def subscription_forecast(self, today=None):
-        """有効な定期支払いと、今日以降の次回支払日を返す。"""
+    def automatic_ids(self):
+        return {row[6] for rows in self.data.values() for row in rows if len(row) > 6 and row[6]}
+
+    def pending_schedule(self, item, start, through=None, *, existing=None):
+        """新たに登録できる回だけを返す。既存明細の走査は候補があるときだけ。"""
+        if not item['enabled']:
+            return
+        for number, due in self.iter_recurring_payment_dates(item, through, since=start):
+            if (due.isoformat() <= item['skip_through']
+                    or (due.year, due.month) in self.unreadable_months
+                    or self.is_closed(due.year, due.month)):
+                continue
+            occurrence = f"{item['id']}:{due.year}-{due.month:02d}"
+            if occurrence in self.subscription_runs or (existing is not None and occurrence in existing):
+                continue
+            yield number, due, occurrence
+
+    def subscription_forecast(self, today=None, *, existing=None):
+        """次に自動登録される日。すでに登録した当日分は含めない。"""
         today = today or datetime.date.today()
         result = []
-        for item in self.subscriptions:
-            values = self.recurring_payment_values(item)
-            if not values['enabled']:
-                continue
-            skip_through = datetime.date.fromisoformat(values['skip_through']) if values.get('skip_through') else None
-            for _, due in self.iter_recurring_payment_dates(values):
-                if skip_through and due <= skip_through:
-                    continue
-                if due >= today:
-                    result.append((values, due))
-                    break
-        return result
-
-    def recurring_payment_year_total(self, today=None):
-        """今日から12か月間に予定されている定期支払いの合計。"""
-        today = today or datetime.date.today()
-        through_month = self._add_months(datetime.date(today.year, today.month, 1), 12)
-        through = datetime.date(
-            through_month.year, through_month.month,
-            min(today.day, calendar.monthrange(through_month.year, through_month.month)[1]))
-        total = 0
+        if existing is None and self.subscriptions:
+            existing = self.automatic_ids()
         for raw in self.subscriptions:
             item = self.recurring_payment_values(raw)
-            if not item['enabled']:
-                continue
-            skip_through = datetime.date.fromisoformat(item['skip_through']) if item.get('skip_through') else None
-            total += sum(int(item['amount']) for _, due in self.iter_recurring_payment_dates(item, through)
-                         if today <= due < through and (not skip_through or due > skip_through))
-        return total
+            upcoming = next(self.pending_schedule(item, today, existing=existing), None)
+            if upcoming:
+                result.append((item, upcoming[1]))
+        return result
+
+    def recurring_payment_year_total(self, today=None, *, existing=None):
+        """今日から12か月間の未登録の予定額。"""
+        today = today or datetime.date.today()
+        if today.year == 9999:
+            end = datetime.date.max
+        else:
+            last_day = calendar.monthrange(today.year + 1, today.month)[1]
+            end = today.replace(year=today.year + 1, day=min(today.day, last_day)) - datetime.timedelta(days=1)
+        if existing is None and self.subscriptions:
+            existing = self.automatic_ids()
+        items = map(self.recurring_payment_values, self.subscriptions)
+        return sum(int(item['amount']) for item in items
+                   for _ in self.pending_schedule(item, today, end, existing=existing))
 
     def duplicate_candidates(self, imported, include_existing=True):
-        seen = set()
-        for year, month, day, _, rows in (self.iter_cells() if include_existing else []):
-            for row in rows:
-                value = normalize(row)
-                seen.add(((year, month, day), value[0], parse_amount(value[1])))
-        matches = []
-        for key, rows in imported.items():
-            date = self._parse_key(key)[:3]
-            for row in rows:
-                value = normalize(row)
-                signature = (date, value[0], parse_amount(value[1]))
-                if signature in seen:
-                    matches.append((key, value))
-                seen.add(signature)
-        return matches
+        from models.review import duplicate_positions
+        return [(key, normalize(imported[key][index]))
+                for key, index in duplicate_positions(self, imported, include_existing)]

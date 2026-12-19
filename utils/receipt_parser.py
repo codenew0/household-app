@@ -50,7 +50,9 @@ def spatial_rows(layout):
     return sorted(groups, key=lambda g: g['top'])
 
 
-NON_PRODUCT = re.compile(r'合計|小計|消費税|税等|対象|点数|領収|お預|お釣|還元|会員|ポイント|支払|クレジット|PayPay|現金|レジ|責[:、]|[0-9]{4}年', re.I)
+# 「体温計」「計量スプーン」など品名中の「計」で商品欄を打ち切らない。
+SUMMARY = re.compile(r'(?:合|小|総|会|税込|税抜|商品)(?:計|言十)|^(?:計|言十)(?=$|[¥\\0-9:(])|消費税|お預')
+NON_PRODUCT = re.compile(r'税等|対象|点数|領収|お釣|還元|会員|ポイント|支払|クレジット|PayPay|現金|レジ|責[:、]|[0-9]{4}年', re.I)
 
 
 def parse_layout(layout):
@@ -62,8 +64,9 @@ def parse_layout(layout):
         words = sorted(row['words'], key=lambda w: w['x'])
         raw = join_words(words)
         text = compact(raw)
-        if NON_PRODUCT.search(text) or re.search(r'計|言十', text):
-            if first_product and re.search(r'計|言十|消費税|お預', text):
+        summary = SUMMARY.search(text)
+        if summary or NON_PRODUCT.search(text):
+            if first_product and summary:
                 finished = True
             other.append(raw)
             continue
@@ -112,20 +115,20 @@ def recognize_products(path):
                     item['name'] = better['name']
             # 数字だけの価格が日本語OCRに無視される場合は、価格列を英語OCRで再認識。
             positions = [item['price_x'] for item in parsed['items'] if item['price_x'] is not None]
-            if positions:
+            missing = [item for item in parsed['items'] if item['amount'] is None]
+            if positions and missing:
                 left = max(0, int(min(positions) - 12))
                 price_regions = [dict(item['bounds'], x=left, width=int(layout['width']) - left, language='en')
-                                 for item in parsed['items']]
+                                 for item in missing]
                 numbers = recognize_layout(path, price_regions)
-                for item, region in zip(parsed['items'], numbers['regions']):
+                for item, region in zip(missing, numbers['regions']):
                     text = ''.join(w['text'] for line in region['lines'] for w in sorted(line['words'], key=lambda w: w['x']))
                     match = re.match(r'^[¥￥\\]?([0-9][0-9,]*)', compact(text))
-                    if item['amount'] is None and match:
+                    if match:
                         item['amount'] = int(match.group(1).replace(',', ''))
                         item['note'] = '価格欄の再認識・要確認'
         except (RuntimeError, ValueError):
             parsed['other'].append('行ごとの再認識に失敗しました。元のOCR結果を表示しています。')
-    if parsed['items']:
         _refine_preprocessed(path, layout, parsed)
     parsed['width'], parsed['height'] = layout['width'], layout['height']
     return parsed

@@ -16,21 +16,29 @@ class CellCursor:
         self.color = color
         self.width = width
         self.frames = []
-        self._pending = False
+        self._placed = []
+        self._pending = None
+        tree.bind('<Destroy>', self._cancel_refresh, add=True)
         tree.bind('<Configure>', lambda event: self.schedule(), add=True)
         tree.bind('<ButtonRelease-1>', lambda event: self.schedule(), add=True)  # 列幅の変更
 
     def schedule(self):
         """同じアイドル時間内の複数回の更新要求を1回にまとめる。"""
-        if not self._pending:
-            self._pending = True
-            self.tree.after_idle(self.refresh)
+        if self._pending is None and self.tree.winfo_exists():
+            self._pending = self.tree.after_idle(self.refresh)
+
+    def _cancel_refresh(self, event):
+        if self._pending is not None:
+            self.tree.after_cancel(self._pending)
+            self._pending = None
 
     def refresh(self):
-        self._pending = False
+        self._pending = None
         if not self.tree.winfo_exists():
             return
         rects = self.rects()[:self.MAX_BOXES]
+        if rects == self._placed:
+            return
         while len(self.frames) < len(rects) * 4:
             frame = tk.Frame(self.tree, bg=self.color)
             # 枠線の上のクリックも、その下のセルへのクリックとして扱う。
@@ -44,8 +52,9 @@ class CellCursor:
             bottom.place(x=x0, y=y1 - w, width=x1 - x0, height=w)
             left.place(x=x0, y=y0, width=w, height=y1 - y0)
             right.place(x=x1 - w, y=y0, width=w, height=y1 - y0)
-        for frame in self.frames[len(rects) * 4:]:
+        for frame in self.frames[len(rects) * 4:len(self._placed) * 4]:
             frame.place_forget()
+        self._placed = rects
 
     def _forward(self, event, sequence):
         x = event.x_root - self.tree.winfo_rootx()

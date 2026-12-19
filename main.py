@@ -29,7 +29,6 @@ if __name__ == '__main__':
 from config import JSON_DIR  # noqa: E402  （--data-dir の反映後に読み込む）
 from ui.main_window import MainWindow  # noqa: E402
 from utils.app_logging import logger, setup_logging  # noqa: E402
-from utils.font_utils import setup_japanese_font  # noqa: E402
 from utils.instance_lock import acquire_lock, release_lock  # noqa: E402
 
 # 多重起動の防止はデータフォルダごと（テストデータと本番データは同時に開ける）
@@ -73,7 +72,6 @@ def main():
 
     root = None
     try:
-        setup_japanese_font()
         root = tk.Tk()
         root.report_callback_exception = report_callback_exception(root)
         MainWindow(root)

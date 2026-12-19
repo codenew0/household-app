@@ -169,7 +169,6 @@ def build(manager, today, months, rng):
         for row in rows:
             if row[6] and row[0] in ('東京電力', 'ドコモ') and not row[5]:
                 row[1] = str(int(row[1]) + rng.randrange(-900, 1500, 10))
-    manager.transaction_partners = {row[0] for rows in data.values() for row in rows if row[0]}
 
 
 def to_card_name(text):

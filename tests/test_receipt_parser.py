@@ -1,9 +1,10 @@
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from utils.receipt_parser import amount, parse_layout
+from utils.receipt_parser import amount, parse_layout, recognize_products
 
 
 def line(text, x, y, width=100):
@@ -11,6 +12,43 @@ def line(text, x, y, width=100):
 
 
 class ReceiptParserTests(unittest.TestCase):
+    @patch('utils.receipt_parser._refine_preprocessed')
+    @patch('utils.receipt_ocr.recognize_layout')
+    def test_price_only_ocr_requests_missing_prices_only(self, recognize, contrast):
+        layout = {'width': 1000, 'height': 800, 'lines': [
+            line('トマト', 50, 100), line('198軽', 780, 100),
+            line('菜箸33cm', 50, 140, 260)]}
+        recognize.side_effect = [layout, {'regions': []}, {'regions': [{'lines': [line('330', 780, 140)]}]}]
+        items = recognize_products('test.jpg')['items']
+        self.assertEqual([item['amount'] for item in items], [198, 330])
+        crops = recognize.call_args_list[2].args[1]
+        self.assertEqual(len(crops), 1)
+        self.assertEqual(crops[0]['y'], items[1]['bounds']['y'])
+        self.assertEqual(crops[0]['language'], 'en')
+        contrast.assert_called_once()
+
+    @patch('utils.receipt_parser._refine_preprocessed')
+    @patch('utils.receipt_ocr.recognize_layout')
+    def test_skip_price_ocr_when_already_recognized_but_keep_conflicting_candidates(self, recognize, contrast):
+        layout = {'width': 1000, 'height': 800, 'lines': [line('トマト', 50, 100), line('198軽', 780, 100)]}
+        recognize.side_effect = [layout, {'regions': [{'lines': [line('トマト', 50, 100), line('199', 780, 100)]}]}]
+        product = recognize_products('test.jpg')['items'][0]
+        self.assertEqual(recognize.call_count, 2)
+        self.assertIn('198 / 199', product['note'])
+        contrast.assert_called_once()
+
+    def test_product_containing_kei_does_not_end_product_list(self):
+        products = [('パン', 120), ('体温計', 880), ('計量スプーン', 110), ('牛乳', 200)]
+        for summary in ('合 計', '合 言 十', '計', '小計'):
+            with self.subTest(summary=summary):
+                rows = products + [(summary, 1310), ('カード', 1310)]
+                layout = {'width': 1000, 'height': 800, 'lines': []}
+                for index, (name, price) in enumerate(rows):
+                    y = 50 + index * 45
+                    layout['lines'].extend([line(name, 50, y), line(str(price), 780, y)])
+                parsed = parse_layout(layout)
+                self.assertEqual([(row['name'], row['amount']) for row in parsed['items']], products)
+
     def test_separate_columns_and_scrambled_order(self):
         layout = {'width': 1000, 'height': 800, 'lines': [
             line('119軽', 780, 143), line('108軽', 780, 100),

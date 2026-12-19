@@ -7,6 +7,11 @@ import datetime
 import io
 import re
 import unicodedata
+from collections import defaultdict
+from itertools import islice
+
+from models.master_data import clean_name as clean
+from models.receipts import group_receipt_entries
 
 # 汎用CSVのひな形。列は見出し名（1行目などにある列名）か、1から数えた列番号で指定する。
 PRESET_PROFILES = {
@@ -64,18 +69,20 @@ def parse_smbc_csv(text, source='三井住友カード'):
     """
     rows = []
     for cells in parse_csv_rows(text):
-        date_index = next((i for i, cell in enumerate(cells) if parse_date(cell) and len(cell.strip()) <= 20), None)
-        if date_index is None:
+        date = next(((i, value) for i, cell in enumerate(cells)
+                     if len(cell.strip()) <= 20 and (value := parse_date(cell))), None)
+        if date is None:
             continue
+        date_index, purchase = date
         description_index = next((i for i in range(date_index + 1, len(cells))
                                   if cells[i].strip() and parse_money(cells[i]) is None), None)
         if description_index is None:
             continue
-        amount = next((parse_money(cell) for cell in cells[description_index + 1:]
-                       if parse_money(cell) is not None), None)
+        amount = next((value for cell in cells[description_index + 1:]
+                       if (value := parse_money(cell)) is not None), None)
         if amount is None or amount == 0:
             continue
-        rows.append({'date': parse_date(cells[date_index]), 'description': clean(cells[description_index]),
+        rows.append({'date': purchase, 'description': clean(cells[description_index]),
                      'amount': amount, 'source': source})
     return rows
 
@@ -97,11 +104,14 @@ def find_header(table, names):
 
 
 def parse_profile_csv(text, profile, source):
+    return list(iter_profile_rows(parse_csv_rows(text), profile, source))
+
+
+def iter_profile_rows(table, profile, source):
     """列の対応（profile）を使ってCSVを読む。
 
     profile の各値は 見出し名のリスト（PRESET_PROFILES）か、1から数えた列番号。
     """
-    table = parse_csv_rows(text)
     keys = ('date', 'description', 'amount')
     if all(isinstance(profile[key], int) for key in keys):
         start, columns = 0, {key: profile[key] - 1 for key in keys}
@@ -111,52 +121,113 @@ def parse_profile_csv(text, profile, source):
             raise ValueError('CSVの見出し（日付・利用先・金額の列名）が見つかりません。'
                              '「その他のCSV」で列を指定してください。')
         start = header + 1
-    rows = []
-    for cells in table[start:]:
-        if max(columns.values()) >= len(cells):
+    last_column = max(columns.values())
+    for cells in islice(table, start, None):
+        if last_column >= len(cells):
             continue
         date = parse_date(cells[columns['date']])
         amount = parse_money(cells[columns['amount']])
         if date is None or amount is None or amount == 0:
             continue  # 見出し・入金・合計などの行
-        rows.append({'date': date, 'description': clean(cells[columns['description']]),
-                     'amount': amount, 'source': source})
-    return rows
+        yield {'date': date, 'description': clean(cells[columns['description']]),
+               'amount': amount, 'source': source}
 
 
-def clean(text):
-    return ' '.join(unicodedata.normalize('NFKC', str(text or '')).split())
+def _match_amount(rows, candidates, tolerance_days):
+    """同額の2つの時系列から、利用明細と家計の行番号の組を返す。
+
+    日付順が交差する2組は、相手を交換しても許容日数を超えず、日差の合計も増えない。
+    このため両方を日付順に並べ、各行を使うか見送るかを順に比較できる。
+    """
+    # 各列に、そこまでの最良の (一致件数, 方法一致件数, -日差合計) と対応履歴を持つ。
+    previous = [((0, 0, 0), None)] * (len(candidates) + 1)
+    for row_index, row in rows:
+        current = [previous[0]]
+        for column, (entry_index, entry) in enumerate(candidates, 1):
+            best, path = previous[column]  # この利用明細を見送る場合
+            if current[-1][0] > best:
+                best, path = current[-1]  # この家計の明細を見送る場合
+            days = abs((entry['date'] - row['date']).days)
+            if days <= tolerance_days:
+                (count, methods, proximity), prefix = previous[column - 1]
+                score = (count + 1, methods + bool(entry['method']), proximity - days)
+                if score > best:
+                    best = score
+                    path = (row_index, entry_index, prefix)
+            current.append((best, path))
+        previous = current
+
+    path = previous[-1][1]
+    while path:
+        row_index, entry_index, path = path
+        yield row_index, entry_index
 
 
-def reconcile(statement, entries, tolerance_days=3):
+def _match_windows(rows, entries, tolerance, candidates):
+    """同額でも日付の候補範囲が重ならない取引は、別々の小さな照合問題として扱う。"""
+    entries.sort(key=lambda pair: (pair[1]['date'], not pair[1]['method']))
+    days = [entry['date'].toordinal() for _, entry in entries]
+    left = right = start = end = 0
+    group = []
+    for item in rows:
+        row = item[1]
+        day = row['date'].toordinal()
+        while left < len(days) and days[left] < day - tolerance:
+            left += 1
+        right = max(right, left)
+        while right < len(days) and days[right] <= day + tolerance:
+            right += 1
+        if candidates is not None:
+            candidates[id(row)] = [entry for _, entry in entries[left:right]]
+        if left == right:
+            continue
+        if group and left >= end:
+            yield from _match_amount(group, entries[start:end], tolerance)
+            group = []
+        if not group:
+            start = left
+        group.append(item)
+        end = right
+    if group:
+        yield from _match_amount(group, entries[start:end], tolerance)
+
+
+def reconcile(statement, entries, tolerance_days=3, *, candidates=None):
     """利用明細と家計の明細を、金額が同じで日付が近いもの同士で対応づける。
 
     entries: [{'date', 'amount', 'method', ...}]（照合する支払方法の明細と、支払方法が空欄の明細）
-    method が空欄の明細は、同じ支払方法の明細で対応が無い時だけ使う。
+    candidates: 指定時は、利用明細の id(row) ごとに同額・許容日内の候補を格納する。
+        日付・利用先・金額が完全に同じ取引も、別々の利用明細として扱う。
+    一致件数を最大にし、同数なら支払方法の一致が多く、日付のずれが小さい組を優先する。
 
     Returns:
         matched: [(明細の行, 家計の明細)]
         missing: 家計に無い利用明細（入力漏れの候補）
         extra: 利用明細に無い家計の明細（支払方法が一致するものだけ）
     """
-    used, matched, missing = set(), [], []
-    for row in sorted(statement, key=lambda item: (item['date'], item['amount'])):
-        def candidates(blank_method):
-            return [(abs((entry['date'] - row['date']).days), index) for index, entry in enumerate(entries)
-                    if index not in used and entry['amount'] == row['amount']
-                    and (not entry['method']) == blank_method
-                    and abs((entry['date'] - row['date']).days) <= tolerance_days]
-        found = candidates(False) or candidates(True)
-        if found:
-            _, index = min(found)
-            used.add(index)
-            matched.append((row, entries[index]))
-        else:
-            missing.append(row)
-    if statement:
-        first, last = min(row['date'] for row in statement), max(row['date'] for row in statement)
-        extra = [entry for index, entry in enumerate(entries)
-                 if index not in used and entry['method'] and first <= entry['date'] <= last]
-    else:
-        extra = []
+    if candidates is not None:
+        candidates.clear()
+    ordered = sorted(statement, key=lambda item: (item['date'], item['amount']))
+    if not ordered:
+        return [], [], []
+    entries = group_receipt_entries(entries)
+    rows_by_amount = defaultdict(list)
+    entries_by_amount = defaultdict(list)
+    for index, row in enumerate(ordered):
+        rows_by_amount[row['amount']].append((index, row))
+    for index, entry in enumerate(entries):
+        if entry['amount'] in rows_by_amount:
+            entries_by_amount[entry['amount']].append((index, entry))
+
+    assignments = {}
+    for amount, rows in rows_by_amount.items():
+        if amount in entries_by_amount:
+            assignments.update(_match_windows(rows, entries_by_amount[amount], tolerance_days, candidates))
+
+    matched = [(row, entries[assignments[i]]) for i, row in enumerate(ordered) if i in assignments]
+    missing = [row for i, row in enumerate(ordered) if i not in assignments]
+    used = set(assignments.values())
+    first, last = ordered[0]['date'], ordered[-1]['date']
+    extra = [entry for i, entry in enumerate(entries)
+             if i not in used and entry['method'] and first <= entry['date'] <= last]
     return matched, missing, sorted(extra, key=lambda entry: entry['date'])

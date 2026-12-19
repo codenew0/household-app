@@ -71,34 +71,44 @@ def item_key(raw):
     return name_key(_strip(unicodedata.normalize('NFKC', raw or '')))
 
 
-_TOTAL = re.compile(r'(?<!小)合\s*計|お\s*買\s*上|お支払(?:い)?\s*(?:金額|合計)|ご請求額')
-_NUMBER = re.compile(r'[¥\\]?\s*(\d{1,3}(?:,\d{3})+|\d+)')
+_TOTAL = re.compile(r'(?<!小)合計|お買上(?:げ)?(?:金額)?|お支払(?:い)?(?:金額|合計)|ご請求額')
+_AMOUNT = re.compile(r'[:：]?[¥\\]?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:円)?(?:税込)?$')
+_NOT_TOTAL = re.compile(r'点数|対象|内税|消費税|税額|税\d|預[りか]|お釣|ポイント|割引|値引|還元|クーポン')
 
 
 def detect_total(lines):
-    """「合計」の行から支払額を読む（小計・税額の行は除く）。見つからなければNone。"""
-    candidates = []
-    for line in lines:
-        text = unicodedata.normalize('NFKC', line)
-        if _TOTAL.search(text) and not re.search(r'点数|対象|内税|消費税|税額|税\s*\d', text):
-            numbers = [int(match.replace(',', '')) for match in _NUMBER.findall(text.split('計')[-1] if '計' in text else text)]
-            numbers = [number for number in numbers if number > 0]
-            if numbers:
-                candidates.append(numbers[-1])
-    return candidates[0] if candidates else None
+    """印字の空きや金額が独立した行にも対応し、税・ポイント・預り額は採用しない。"""
+    compact = [re.sub(r'\s+', '', unicodedata.normalize('NFKC', line)) for line in lines]
+    fallback = None
+    for i, text in enumerate(compact):
+        match = _TOTAL.search(text)
+        if not match or _NOT_TOTAL.search(text):
+            continue
+        value = text[match.end():].replace('(税込)', '').replace('税込', '')
+        if not value and i + 1 < len(compact):
+            value = compact[i + 1]
+        amount = _AMOUNT.fullmatch(value)
+        if amount and (number := int(amount.group(1).replace(',', ''))) > 0:
+            if match.group() == '合計':
+                return number
+            if fallback is None:
+                fallback = number
+    return fallback
 
 
 _DATES = (
-    re.compile(r'(20\d{2})\s*[年/.\-]\s*(\d{1,2})\s*[月/.\-]\s*(\d{1,2})'),
+    re.compile(r'(?<!\d)((?:19|20)\d{2})\s*[年/.\-]\s*(\d{1,2})\s*[月/.\-]\s*(\d{1,2})(?!\d)'),
     re.compile(r'(?<!\d)(\d{2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*(\d{1,2})(?!\d)'),
 )
 
 
 def detect_date(lines, today=None):
-    """レシートの日付（無い・未来・1年以上前なら None）。"""
+    """購入日を返す。過去のレシートも対象。未来や期限の行は候補にしない。"""
     today = today or datetime.date.today()
     for line in lines:
         text = unicodedata.normalize('NFKC', line)
+        if re.search(r'期限|有効期間|締切|発行日から', text):
+            continue
         for pattern in _DATES:
             match = pattern.search(text)
             if not match:
@@ -110,12 +120,14 @@ def detect_date(lines, today=None):
                 date = datetime.date(year, month, day)
             except ValueError:
                 continue
-            if today - datetime.timedelta(days=400) <= date <= today:
+            # 西暦4桁は古いレシートも採用。2桁年（「12-5-3」）は住所の番地と同じ形なので最近の日付だけ。
+            if date <= today and (pattern is _DATES[0] or today - datetime.timedelta(days=400) <= date):
                 return date
     return None
 
 
-_NOT_STORE = re.compile(r'TEL|電話|領収|レシート|No\.?|〒|住所|市|区|町|登録番号|ありがとう|いらっしゃい|\d{2,}[-‐]\d', re.I)
+_NOT_STORE = re.compile(r'TEL|電話|領収|レシート|No\.?|〒|住所|市|区|町|登録番号|ありがとう|いらっしゃい|レジ|担当|'
+                        r'期限|小計|点数|税額|お預|税率|[¥\\]\s*\d|\d{2,}[-‐]\d|\d{2,}\s*[軽円]?\s*$', re.I)
 
 
 def detect_store(lines, known_partners=()):
@@ -128,7 +140,10 @@ def detect_store(lines, known_partners=()):
                 return name
     for line in head:
         text = clean_name(line)
-        if len(re.sub(r'[\W\d_]', '', text)) >= 2 and not _NOT_STORE.search(text):
+        if any(pattern.search(text) for pattern in _DATES):
+            break  # 購入日時から先は商品名や担当者を店名にしない
+        if (len(re.sub(r'[\W\d_]', '', text)) >= 2 and not _NOT_STORE.search(text)
+                and not _TOTAL.search(re.sub(r'\s+', '', text))):
             return text
     return ''
 
