@@ -401,5 +401,5 @@ python main.py --data-dir sample_data         # テストデータで起動
 
 ```bash
 pip install pyinstaller
-pyinstaller main.py --onefile --noconsole --icon=money.ico --name 家計.exe
+pyinstaller main.py --onefile --noconsole --icon=money.ico --add-data "money.ico;." --name 家計.exe
 ```

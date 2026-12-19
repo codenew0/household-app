@@ -159,6 +159,11 @@ class MainWindow:
             # テストデータを開いていることを常に分かるようにする
             title += f"　［別データ: {self.data_manager.JSON_DIR}］"
         self.root.title(title)
+        try:
+            # default= で、後から開くダイアログにも同じアイコンを使う
+            self.root.iconbitmap(default=config.ICON_FILE)
+        except tk.TclError:
+            pass  # .ico を使えない環境（Windows以外など）では既定のアイコンのまま
         self.window_state_path = os.path.join(self.data_manager.JSON_DIR, window_state.FILE_NAME)
         self.view_path = os.path.join(self.data_manager.JSON_DIR, 'views.json')
         try:

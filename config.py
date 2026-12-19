@@ -25,6 +25,16 @@ def get_app_path():
 # スクリプトのディレクトリを取得
 SCRIPT_DIR = get_app_path()
 
+
+def resource_path(name):
+    """アプリに同梱したファイル（アイコンなど）の場所。EXEでは展開先の一時フォルダ。"""
+    base = getattr(sys, '_MEIPASS', None) or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, name)
+
+
+# ウィンドウ・ダイアログ・EXEのアイコン
+ICON_FILE = resource_path("money.ico")
+
 # データの保存先。通常はアプリと同じフォルダの household_json。
 # 起動時の --data-dir（環境変数 HOUSEHOLD_DATA_DIR）で別フォルダを使える（テストデータ用）。
 DATA_DIR_ENV = "HOUSEHOLD_DATA_DIR"
